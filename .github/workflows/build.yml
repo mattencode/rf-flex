@@ -266,11 +266,13 @@ jobs:
           curl -sL https://go.microsoft.com/fwlink/p/?LinkID=253170 -o wdk-redist.msi
           curl -sL https://github.com/mcuee/libusb-win32/releases/download/release_1.4.0.0/libusb-win32-bin-1.4.0.0.zip -o libusb0.zip
           curl -sL https://github.com/mcuee/libusbk/releases/download/V3.1.0.0/libusbK-3.1.0.0-bin.7z -o libusbk.7z
-          msiexec /a wdk-redist.msi /qn TARGETDIR=%CD%\wdk
+          start /wait msiexec /a wdk-redist.msi /qn TARGETDIR=%CD%\wdk
           7z x -y libusb0.zip > nul
           7z x -y libusbk.7z > nul
-          move libusb-win32* libusb0
-          move libusbK* libusbk
+          del libusb0.zip libusbk.7z wdk-redist.msi
+          move libusb-win32* libusb0 || exit /b 1
+          move libusbK* libusbk || exit /b 1
+          if not exist libusbk\bin\sys\amd64\libusbK.sys exit /b 1
 
       # libwdi's projects use the Visual Studio 2022 tools (v143): windows-2022 has them, windows-2025 no longer
       - name: Add MSBuild
