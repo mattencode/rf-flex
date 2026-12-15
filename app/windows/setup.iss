@@ -52,8 +52,8 @@ Source: "{#Src}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion rec
 Type: files; Name: "{app}\rf-flex-cps-site-*.zip"
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\RF-FLEX CPS.exe"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\RF-FLEX CPS.exe"; Tasks: desktopicon
+Name: "{group}\{#AppName}"; Filename: "{app}\RF-FLEX CPS.exe"; AppUserModelID: "RFFLEX.CPS"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\RF-FLEX CPS.exe"; AppUserModelID: "RFFLEX.CPS"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\RF-FLEX CPS.exe"; Description: "Start {#AppName}"; Flags: postinstall nowait skipifsilent runasoriginaluser

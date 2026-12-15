@@ -492,7 +492,93 @@ def open_window(url):
 	args = [exe, "--app=" + url, "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
 		"--window-size=1280,900", "--lang=en-US"]
 	log("browser:", exe)
-	return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	if kind == "win" and getattr(sys, "frozen", False):
+		threading.Thread(target=taskbar_identity, args=(proc,), daemon=True).start()
+	return proc
+
+
+# Windows: the browser window gets the app's taskbar identity (the ID of the Start menu shortcut, the app's icon file,
+# and the app as the program a pinned button starts). Without it the taskbar shows the page's 16-pixel icon, enlarged.
+APP_ID = "RFFLEX.CPS"
+
+
+def taskbar_identity(proc):
+	try:
+		import ctypes
+		from ctypes import wintypes
+		ole32, shell32, user32 = ctypes.windll.ole32, ctypes.windll.shell32, ctypes.windll.user32
+
+		class GUID(ctypes.Structure):
+			_fields_ = [("d1", wintypes.DWORD), ("d2", wintypes.WORD), ("d3", wintypes.WORD), ("d4", ctypes.c_ubyte * 8)]
+
+		class PROPERTYKEY(ctypes.Structure):
+			_fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+		class PROPVARIANT(ctypes.Structure):	# only the string form (VT_LPWSTR)
+			_fields_ = [("vt", wintypes.WORD), ("r1", wintypes.WORD), ("r2", wintypes.WORD), ("r3", wintypes.WORD),
+				("pwsz", ctypes.c_wchar_p), ("pad", ctypes.c_void_p)]
+
+		def guid(s):
+			g = GUID()
+			ole32.CLSIDFromString(ctypes.c_wchar_p("{%s}" % s), ctypes.byref(g))
+			return g
+
+		iid = guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")	# IPropertyStore
+		fmt = guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3")	# System.AppUserModel.*
+		exe = sys.executable
+		ico = os.path.join(APP_DIR, "rf-flex.ico")
+		values = [(2, '"%s"' % exe),				# RelaunchCommand
+			(4, "RF-FLEX CPS"),				# RelaunchDisplayNameResource
+			(3, (ico if os.path.isfile(ico) else exe) + ",0"),	# RelaunchIconResource
+			(5, APP_ID)]					# ID: last, as it regroups the button
+		SetValue = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))
+		Commit = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)
+		Release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
+		shell32.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+		user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+		user32.IsWindowVisible.argtypes = [wintypes.HWND]
+		user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+		user32.GetWindow.restype = wintypes.HWND
+		EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+		ole32.CoInitialize(None)
+
+		def tag(hwnd):
+			store = ctypes.c_void_p()
+			if shell32.SHGetPropertyStoreForWindow(hwnd, ctypes.byref(iid), ctypes.byref(store)) != 0 or not store:
+				return False
+			vtbl = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+			ok = True
+			for pid, text in values:
+				pv = PROPVARIANT(vt=31, pwsz=text)
+				ok = SetValue(vtbl[6])(store, ctypes.byref(PROPERTYKEY(fmt, pid)), ctypes.byref(pv)) == 0 and ok
+			Commit(vtbl[7])(store)
+			Release(vtbl[2])(store)
+			return ok
+
+		done = set()
+		# the browser makes its window after a moment, and maybe more later (a second window): look for a while
+		i = 0
+		while True:
+			i += 1
+			if proc.poll() is not None:
+				return
+			found = []
+
+			def each(hwnd, _):
+				pid = wintypes.DWORD()
+				user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+				if pid.value == proc.pid and user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4):	# GW_OWNER
+					found.append(hwnd)
+				return True
+			user32.EnumWindows(EnumProc(each), 0)
+			for hwnd in found:
+				if hwnd not in done and tag(hwnd):
+					done.add(hwnd)
+					log("taskbar identity set")
+			time.sleep(0.5 if i < 60 else 5)
+	except Exception as e:
+		log("could not set the taskbar identity:", e)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
