@@ -272,9 +272,12 @@ jobs:
           move libusb-win32* libusb0
           move libusbK* libusbk
 
+      # libwdi's projects use the Visual Studio 2022 tools (v143): the image's newer Visual Studio does not have them
       - name: Add MSBuild
         if: steps.wdi-cache.outputs.cache-hit != 'true'
         uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: "[17.0,18.0)"
 
       - name: Build the driver installer
         if: steps.wdi-cache.outputs.cache-hit != 'true'
@@ -282,10 +285,10 @@ jobs:
         working-directory: libwdi
         run: |
           msbuild libwdi.sln /m /p:Configuration=Release,Platform=x64,BuildMacros="WDK_DIR=\"../wdk/Windows Kits/8.0\";LIBUSB0_DIR=\"../libusb0\";LIBUSBK_DIR=\"../libusbk/bin\""
+          if errorlevel 1 exit /b 1
           mkdir ..\wdi
-          copy x64\Release\examples\wdi-simple.exe ..\wdi\
-          copy COPYING-LGPL ..\wdi\
-          copy COPYING ..\wdi\
+          copy x64\Release\examples\wdi-simple.exe ..\wdi\ || exit /b 1
+          copy COPYING-LGPL ..\wdi\ || exit /b 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
