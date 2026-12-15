@@ -57,7 +57,7 @@ jobs:
 
       - name: Get RF-FLEX
         if: steps.check.outputs.skip == 'false'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: rfflex
 
@@ -101,7 +101,7 @@ jobs:
 
       - name: Cache the compiler
         if: steps.check.outputs.skip == 'false'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/opt
           key: arm-${{ hashFiles('rf/platform/stm32f4/platform.toml') }}
@@ -188,7 +188,7 @@ jobs:
 
       - name: Keep the site for the Windows setup
         if: steps.check.outputs.skip == 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: site
           path: |
@@ -235,24 +235,24 @@ jobs:
   windows-setup:
     needs: build
     if: needs.build.outputs.skip == 'false'
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 30
     env:
       LIBWDI_TAG: v1.5.1
       TAG: ${{ needs.build.outputs.tag }}
     steps:
       - name: Get RF-FLEX
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Get the site
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: site
           path: setup-src
 
       - name: Cache the driver installer
         id: wdi-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: wdi
           key: wdi-simple-${{ env.LIBWDI_TAG }}-x64
@@ -272,10 +272,10 @@ jobs:
           move libusb-win32* libusb0
           move libusbK* libusbk
 
-      # libwdi's projects use the Visual Studio 2022 tools (v143): the image's newer Visual Studio does not have them
+      # libwdi's projects use the Visual Studio 2022 tools (v143): windows-2022 has them, windows-2025 no longer
       - name: Add MSBuild
         if: steps.wdi-cache.outputs.cache-hit != 'true'
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
         with:
           vs-version: "[17.0,18.0)"
 
@@ -291,7 +291,7 @@ jobs:
           copy COPYING-LGPL ..\wdi\ || exit /b 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
