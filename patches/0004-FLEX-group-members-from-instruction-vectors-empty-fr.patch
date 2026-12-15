@@ -1,4 +1,4 @@
-From 10fe28316423b1338667322b27ad8a1417b7244e Mon Sep 17 00:00:00 2001
+From 1cc79d1b79445270c6fbb39ce92b3613c61f4a3a Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 12:58:14 +0100
 Subject: [PATCH 4/7] FLEX: group members from instruction vectors; empty
@@ -185,10 +185,10 @@ index 53a03a9c..1b07a09a 100644
  enum {
  	FLEX_F_GROUP		= 1u << 0,	// sent to a temporary (group) address
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index 5fb61fbb..c2f35ae1 100644
+index a37e97f6..3bc7082d 100644
 --- a/core/ui/lang/es.po
 +++ b/core/ui/lang/es.po
-@@ -1474,7 +1474,7 @@ msgstr ""
+@@ -1494,7 +1494,7 @@ msgstr ""
  
  #: core/ui/ui_flex.c
  msgctxt "FLEX_BODY_GROUP"
@@ -198,10 +198,10 @@ index 5fb61fbb..c2f35ae1 100644
  
  #: core/ui/ui_gps.c
 diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index 7c0aaeee..2ea17688 100644
+index 2af006dd..dc4e6203 100644
 --- a/core/ui/lang/fr.po
 +++ b/core/ui/lang/fr.po
-@@ -1474,7 +1474,7 @@ msgstr ""
+@@ -1494,7 +1494,7 @@ msgstr ""
  
  #: core/ui/ui_flex.c
  msgctxt "FLEX_BODY_GROUP"
@@ -211,10 +211,10 @@ index 7c0aaeee..2ea17688 100644
  
  #: core/ui/ui_gps.c
 diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index e8242712..03ae1a49 100644
+index 23308941..ce95d9a5 100644
 --- a/core/ui/lang/it.po
 +++ b/core/ui/lang/it.po
-@@ -1474,7 +1474,7 @@ msgstr ""
+@@ -1494,7 +1494,7 @@ msgstr ""
  
  #: core/ui/ui_flex.c
  msgctxt "FLEX_BODY_GROUP"
@@ -224,10 +224,10 @@ index e8242712..03ae1a49 100644
  
  #: core/ui/ui_gps.c
 diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index 64212183..8a85581e 100644
+index ca2a2fb8..4937cb92 100644
 --- a/core/ui/lang/zh.po
 +++ b/core/ui/lang/zh.po
-@@ -1476,7 +1476,7 @@ msgstr ""
+@@ -1496,7 +1496,7 @@ msgstr ""
  
  #: core/ui/ui_flex.c
  msgctxt "FLEX_BODY_GROUP"
@@ -447,10 +447,10 @@ index 070592f8..6b175cb6 100644
  	}
  	for (unsigned i = 0; i < m; i++) {
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index b0c0ad79..367ec3dd 100644
+index 9be29296..5fbc1b3b 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -1632,15 +1632,23 @@ static void test_tx(void)
+@@ -1666,15 +1666,23 @@ static void test_tx(void)
  // samples to the decoder, refuses PTT; any other channel stops the tap first
  static void test_flex(void)
  {
@@ -478,7 +478,7 @@ index b0c0ad79..367ec3dd 100644
  	memset(bits + nb, 0, 64);
  	nb += 64;
  	mod_t mo = { 8000.0, 1600.0, 6000.0, 500.0, 0.05, false };
-@@ -1660,14 +1668,17 @@ static void test_flex(void)
+@@ -1694,14 +1702,17 @@ static void test_flex(void)
  	flex_status_t st;
  	flex_svc_status(&st);
  	CHECK(st.running);

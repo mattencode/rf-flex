@@ -1,4 +1,4 @@
-From 3aee97123b703587c83b73c06be17a7aab336b31 Mon Sep 17 00:00:00 2001
+From ac947972b125e9586f060adec18d366fd6576079 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 13:12:18 +0100
 Subject: [PATCH 5/7] FLEX: show and keep the messages only, no capcodes
@@ -157,7 +157,7 @@ index 1b07a09a..dd99f8d8 100644
  	uint8_t cycle, frame;
  	uint8_t flags;			// FLEX_F_*
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index c2f35ae1..7693e932 100644
+index 3bc7082d..8109d30e 100644
 --- a/core/ui/lang/es.po
 +++ b/core/ui/lang/es.po
 @@ -217,9 +217,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
@@ -173,7 +173,7 @@ index c2f35ae1..7693e932 100644
  msgstr ""
  
  #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
-@@ -1452,11 +1452,6 @@ msgctxt "FLEX_BODY_FRAMES"
+@@ -1472,11 +1472,6 @@ msgctxt "FLEX_BODY_FRAMES"
  msgid "Listening. Frames "
  msgstr ""
  
@@ -185,7 +185,7 @@ index c2f35ae1..7693e932 100644
  #: core/ui/ui_flex.c
  msgctxt "FLEX_EMPTY_NO_PAGES"
  msgid "No pages yet"
-@@ -1467,16 +1462,6 @@ msgctxt "FLEX_BODY_GONE"
+@@ -1487,16 +1482,6 @@ msgctxt "FLEX_BODY_GONE"
  msgid "No longer kept"
  msgstr ""
  
@@ -203,7 +203,7 @@ index c2f35ae1..7693e932 100644
  msgctxt "GPS_TITLE_STATUS"
  msgid "Status"
 diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index 2ea17688..9d4d1247 100644
+index dc4e6203..829b8d9d 100644
 --- a/core/ui/lang/fr.po
 +++ b/core/ui/lang/fr.po
 @@ -217,9 +217,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
@@ -219,7 +219,7 @@ index 2ea17688..9d4d1247 100644
  msgstr ""
  
  #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
-@@ -1452,11 +1452,6 @@ msgctxt "FLEX_BODY_FRAMES"
+@@ -1472,11 +1472,6 @@ msgctxt "FLEX_BODY_FRAMES"
  msgid "Listening. Frames "
  msgstr ""
  
@@ -231,7 +231,7 @@ index 2ea17688..9d4d1247 100644
  #: core/ui/ui_flex.c
  msgctxt "FLEX_EMPTY_NO_PAGES"
  msgid "No pages yet"
-@@ -1467,16 +1462,6 @@ msgctxt "FLEX_BODY_GONE"
+@@ -1487,16 +1482,6 @@ msgctxt "FLEX_BODY_GONE"
  msgid "No longer kept"
  msgstr ""
  
@@ -249,7 +249,7 @@ index 2ea17688..9d4d1247 100644
  msgctxt "GPS_TITLE_STATUS"
  msgid "Status"
 diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index 03ae1a49..ace0d0de 100644
+index ce95d9a5..42260e54 100644
 --- a/core/ui/lang/it.po
 +++ b/core/ui/lang/it.po
 @@ -217,9 +217,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
@@ -265,7 +265,7 @@ index 03ae1a49..ace0d0de 100644
  msgstr ""
  
  #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
-@@ -1452,11 +1452,6 @@ msgctxt "FLEX_BODY_FRAMES"
+@@ -1472,11 +1472,6 @@ msgctxt "FLEX_BODY_FRAMES"
  msgid "Listening. Frames "
  msgstr ""
  
@@ -277,7 +277,7 @@ index 03ae1a49..ace0d0de 100644
  #: core/ui/ui_flex.c
  msgctxt "FLEX_EMPTY_NO_PAGES"
  msgid "No pages yet"
-@@ -1467,16 +1462,6 @@ msgctxt "FLEX_BODY_GONE"
+@@ -1487,16 +1482,6 @@ msgctxt "FLEX_BODY_GONE"
  msgid "No longer kept"
  msgstr ""
  
@@ -295,7 +295,7 @@ index 03ae1a49..ace0d0de 100644
  msgctxt "GPS_TITLE_STATUS"
  msgid "Status"
 diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index 8a85581e..66f8b25d 100644
+index 4937cb92..ef99c0bf 100644
 --- a/core/ui/lang/zh.po
 +++ b/core/ui/lang/zh.po
 @@ -219,9 +219,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
@@ -311,7 +311,7 @@ index 8a85581e..66f8b25d 100644
  msgstr ""
  
  #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
-@@ -1454,11 +1454,6 @@ msgctxt "FLEX_BODY_FRAMES"
+@@ -1474,11 +1474,6 @@ msgctxt "FLEX_BODY_FRAMES"
  msgid "Listening. Frames "
  msgstr ""
  
@@ -323,7 +323,7 @@ index 8a85581e..66f8b25d 100644
  #: core/ui/ui_flex.c
  msgctxt "FLEX_EMPTY_NO_PAGES"
  msgid "No pages yet"
-@@ -1469,16 +1464,6 @@ msgctxt "FLEX_BODY_GONE"
+@@ -1489,16 +1484,6 @@ msgctxt "FLEX_BODY_GONE"
  msgid "No longer kept"
  msgstr ""
  
@@ -341,10 +341,10 @@ index 8a85581e..66f8b25d 100644
  msgctxt "GPS_TITLE_STATUS"
  msgid "Status"
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index a1cb5cb3..d67c2774 100644
+index e0995ce0..5030e28e 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
-@@ -736,8 +736,7 @@ static void handle_event(const ui_event_t *ev)
+@@ -796,8 +796,7 @@ static void handle_event(const ui_event_t *ev)
  #endif
  #if CONFIG_FLEX
  	case UI_EV_FLEX_MESSAGE:
@@ -418,10 +418,10 @@ index 52bdadb6..6499c031 100644
  	sb_str(&b, e.len != 0 ? e.text : type_text(e.type));
  	if (e.flags & (FLEX_F_CONTINUED | FLEX_F_CUT)) {
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index 11f7b75e..0842ef80 100644
+index c73006bc..eb1a24e0 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
-@@ -514,7 +514,7 @@ typedef enum {
+@@ -548,7 +548,7 @@ typedef enum {
  				// says why
  	UI_EV_CODEPLUG_FOREIGN,	// a codeplug write is held: ask what to do with another firmware's codeplug
  	UI_EV_APRS_MESSAGE,	// an APRS message addressed to us: name = sender callsign, text = message text
@@ -480,10 +480,10 @@ index 57b757cb..8a3129e7 100644
  ## 8. Tests
  
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 367ec3dd..123f43d9 100644
+index 5fbc1b3b..e01961e0 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -1633,7 +1633,7 @@ static void test_tx(void)
+@@ -1667,7 +1667,7 @@ static void test_tx(void)
  static void test_flex(void)
  {
  	// Frame 7: two pages to two capcodes with the same text, one more, and two capcodes put in temporary address 2
@@ -492,7 +492,7 @@ index 367ec3dd..123f43d9 100644
  	static const page_t pages[] = {
  		{ 1420059u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false, 0, 0 },
  		{ 1420060u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false, 0, 0 },
-@@ -1671,12 +1671,10 @@ static void test_flex(void)
+@@ -1705,12 +1705,10 @@ static void test_flex(void)
  	poll_for(4500);		// a frame is 1.875 s
  	CHECK(flex_svc_count() == 3);
  	flex_entry_t e;

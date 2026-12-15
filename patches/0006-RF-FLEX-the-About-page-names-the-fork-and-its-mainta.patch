@@ -1,4 +1,4 @@
-From 9ac7ee512308fc902e3404b5420dd5d928af4ec4 Mon Sep 17 00:00:00 2001
+From 5f0ae3595a1838e7e1141aecb6f3104e3acd4484 Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 16:14:13 +0000
 Subject: [PATCH 6/7] RF-FLEX: the About page names the fork and its maintainer
@@ -21,10 +21,10 @@ index 416ea566..9e8d5600 100644
 -Alan Barrow KM4BA <68825469+pinztrek@users.noreply.github.com>
 +Andre (RF-FLEX) <77672997+mattencode@users.noreply.github.com>
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 1c13b14f..e0bd0276 100644
+index bdec2bbe..a4685a9e 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -5589,7 +5589,8 @@ static const char *about_text(void)
+@@ -5753,7 +5753,8 @@ static const char *about_text(void)
  	// wider than the display and the release wrapped without its label. A release: its name, then the commit it was
  	// built from; any other build: the commit alone
  	sb_str(&b, TR(ABOUT_BODY_FIRMWARE, "Firmware: "));
