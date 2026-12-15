@@ -148,6 +148,17 @@ def after(out, version):
 			shutil.rmtree(p)
 		elif os.path.isfile(p):
 			os.remove(p)
+	# only the builds that have a release image: the app has no build service
+	data = os.path.join(out, "data")
+	with open(os.path.join(data, "releases.json"), encoding="utf-8") as f:
+		built = {r.get("variant") for r in json.load(f)["releases"]}
+	with open(os.path.join(data, "variants.json"), encoding="utf-8") as f:
+		variants = json.load(f)
+	variants["variants"] = [v for v in variants["variants"] if v["id"] in built]
+	if not variants["variants"]:
+		sys.exit("customize.py: no variant has a release image")
+	with open(os.path.join(data, "variants.json"), "w", encoding="utf-8") as f:
+		json.dump(variants, f, indent=1)
 	with open(os.path.join(out, "static", "img", "rf-flex.svg"), "w", encoding="utf-8") as f:
 		f.write(ICON)
 	shutil.copy(os.path.join(HERE, "rfflex-start.js"), os.path.join(out, "static", "js", "rfflex-start.js"))

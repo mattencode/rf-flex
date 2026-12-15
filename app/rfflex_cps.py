@@ -269,6 +269,71 @@ def status():
 LAST_PING = [time.time()]
 
 
+# The installer asks a build service for every image (POST builds, then GET builds/<id>, its manifest and its image).
+# RF-FLEX CPS has no build service: it answers from the release images in the site, for a selection that is exactly
+# the features of one of them.
+SAFE = set("abcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def release_images(board):
+	"""The release images of one radio in the current site: [(manifest, manifest path, image path)]"""
+	cur = sites()
+	if not cur or not board or not set(board) <= SAFE:
+		return []
+	d = os.path.join(cur[0][0], "firmware", board)
+	out = []
+	if os.path.isdir(d):
+		for name in sorted(os.listdir(d)):
+			if not name.endswith(".json"):
+				continue
+			try:
+				with open(os.path.join(d, name), encoding="utf-8") as f:
+					m = json.load(f)
+				img = os.path.join(d, os.path.basename(m["image"]["file"]))
+			except (OSError, ValueError, KeyError, TypeError):
+				continue
+			if m.get("board") == board and os.path.isfile(img):
+				out.append((m, os.path.join(d, name), img))
+	return out
+
+
+def build_id(m):
+	return hashlib.sha256(("%s:%s" % (m.get("board"), m.get("version"))).encode()).hexdigest()[:16]
+
+
+def build_answer(bid):
+	return {"id": bid, "status": "done", "manifest": "builds/%s/manifest.json" % bid, "image": "builds/%s/image.bin" % bid}
+
+
+def find_build(bid):
+	cur = sites()
+	if not cur:
+		return None
+	firmware = os.path.join(cur[0][0], "firmware")
+	for board in (os.listdir(firmware) if os.path.isdir(firmware) else []):
+		for m, mpath, ipath in release_images(board):
+			if build_id(m) == bid:
+				return m, mpath, ipath
+	return None
+
+
+def request_build(body):
+	"""(HTTP status, answer) for POST builds"""
+	board = body.get("board") if isinstance(body.get("board"), str) else ""
+	want = set(body.get("features") or [])
+	images = release_images(board)
+	if not images:
+		return 404, {"detail": "RF-FLEX CPS has no firmware for this radio. It installs RF-FLEX on the Baofeng DM-1701 only."}
+	if body.get("options"):
+		return 400, {"detail": "This radio has no build options in RF-FLEX CPS."}
+	ref = body.get("ref")
+	for m, _, _ in sorted(images, key=lambda x: (x[0].get("version") != ref, -(x[0].get("git_time") or 0))):
+		if set(filter(None, str(m.get("features", "")).split(","))) == want:
+			return 200, build_answer(build_id(m))
+	return 400, {"detail": "RF-FLEX CPS has no build service. It installs only the build “%s”, with English as the "
+		"start language." % (images[-1][0].get("variant") or "full").capitalize()}
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
 	server_version = "rf-flex-cps"
 	protocol_version = "HTTP/1.1"
@@ -301,6 +366,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 		if path == "/api/cps/status":
 			LAST_PING[0] = time.time()
 			return self.json(200, status())
+		if path.startswith("/api/rf/builds/"):
+			return self.build_files(path[len("/api/rf/builds/"):])
 		if path.startswith("/api/"):
 			return self.json(404, {"detail": "Not available in RF-FLEX CPS."})
 		cur = sites()
@@ -335,8 +402,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 	def do_POST(self):
 		path = urllib.parse.urlparse(self.path).path
 		n = int(self.headers.get("Content-Length") or 0)
-		if n:
-			self.rfile.read(n)
+		raw = self.rfile.read(n) if n else b""
+		if path == "/api/rf/builds" and self.command == "POST":
+			try:
+				body = json.loads(raw or b"{}")
+			except ValueError:
+				body = None
+			if not isinstance(body, dict):
+				return self.json(400, {"detail": "The request is not valid."})
+			return self.json(*request_build(body))
 		if path == "/api/cps/update":
 			threading.Thread(target=update, daemon=True).start()
 			time.sleep(0.2)
@@ -344,6 +418,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 		return self.json(404, {"detail": "Not available in RF-FLEX CPS."})
 
 	do_PATCH = do_POST
+
+	def build_files(self, rest):
+		"""GET builds/<id>, builds/<id>/manifest.json, builds/<id>/image.bin"""
+		bid, _, what = rest.partition("/")
+		found = find_build(bid)
+		if not found:
+			return self.json(404, {"detail": "There is no such build."})
+		if what == "":
+			return self.json(200, build_answer(bid))
+		if what not in ("manifest.json", "image.bin"):
+			return self.json(404, {"detail": "Not available in RF-FLEX CPS."})
+		with open(found[1] if what == "manifest.json" else found[2], "rb") as f:
+			body = f.read()
+		self.send(200, body, "application/json; charset=utf-8" if what == "manifest.json" else "application/octet-stream")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
