@@ -1,0 +1,56 @@
+From 132581b52b25e1019c214a54c982ceb417e18b1b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:40:42 +0100
+Subject: [PATCH 3/7] FLEX: stop the tap on every path that takes the modem
+
+An APRS transmission, the hotspot, a CW ID and the air interface bench
+change the board without tune(): each lets the tap go first. The tune
+after them (or the next poll) starts it again on the pager channel.
+---
+ core/radio/radio_sm.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 53e26ee9..f2258b4c 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -6381,6 +6381,9 @@ static void aprs_rf_start(radio_sm_t *sm, uint32_t now_ms)
+ 	if (!aprs_rf_take(&sm->aprs_job, now_ms)) {
+ 		return;
+ 	}
++#if CONFIG_FLEX
++	flex_leave(sm);		// the tap lets go before the board leaves DMR; the tune after the job starts it again
++#endif
+ #if CONFIG_SCAN && CONFIG_DUAL_WATCH
+ 	if (dual_running(sm)) {
+ 		rx2_release(sm);	// the other receiver must be quiet while APRS has the transmitter
+@@ -7768,6 +7771,9 @@ static void cw_restore(radio_sm_t *sm)
+ static uint8_t cw_begin(radio_sm_t *sm, uint32_t hz, uint8_t power, const char *text, uint8_t n, uint32_t now_ms)
+ {
+ 	static const subtone_t none = { TONE_NONE, 0 };
++#if CONFIG_FLEX
++	flex_leave(sm);		// the board changes for the CW; the next poll starts the tap again
++#endif
+ 	settings_t *st = &st_copy;
+ 	settings_read(st);
+ 	uint8_t wpm = st->cw_wpm != 0 ? st->cw_wpm : MORSE_WPM_DEFAULT;
+@@ -7897,6 +7903,9 @@ static void hotspot_enter(radio_sm_t *sm, uint32_t rx_hz, uint32_t now_ms)
+ 		return;		// the air interface bench has the modem
+ 	}
+ #endif
++#if CONFIG_FLEX
++	flex_leave(sm);		// the hotspot takes the modem; its end tunes the channel again
++#endif
+ #if CONFIG_SFR
+ 	cw_cancel(sm);
+ #endif
+@@ -7995,6 +8004,9 @@ static void bench_enter(radio_sm_t *sm, uint32_t now_ms)
+ 	if (sm->air_bench || sm->hotspot || sm->ptt || sm->view.state == RS_TX || keyed) {
+ 		return;
+ 	}
++#if CONFIG_FLEX
++	flex_leave(sm);		// the bench takes the modem; leaving it tunes the channel again
++#endif
+ #if CONFIG_SFR
+ 	cw_cancel(sm);
+ #endif

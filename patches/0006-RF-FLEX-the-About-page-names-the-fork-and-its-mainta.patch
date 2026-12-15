@@ -1,0 +1,36 @@
+From 9ac7ee512308fc902e3404b5420dd5d928af4ec4 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:14:13 +0000
+Subject: [PATCH 6/7] RF-FLEX: the About page names the fork and its maintainer
+ (FORKING.md)
+
+---
+ AUTHORS            | 3 +--
+ core/ui/ui_menus.c | 3 ++-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/AUTHORS b/AUTHORS
+index 416ea566..9e8d5600 100644
+--- a/AUTHORS
++++ b/AUTHORS
+@@ -3,5 +3,4 @@
+ # each release), and the git history records who wrote what. Contributors are not added to this file.
+ #
+ # Maintainers, shown on every radio's About page (tools/gen_about.py reads the lines below; # lines are comments):
+-Spencer Fowler N4NQV <19397858+sfowlr@users.noreply.github.com>
+-Alan Barrow KM4BA <68825469+pinztrek@users.noreply.github.com>
++Andre (RF-FLEX) <77672997+mattencode@users.noreply.github.com>
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 1c13b14f..e0bd0276 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -5589,7 +5589,8 @@ static const char *about_text(void)
+ 	// wider than the display and the release wrapped without its label. A release: its name, then the commit it was
+ 	// built from; any other build: the commit alone
+ 	sb_str(&b, TR(ABOUT_BODY_FIRMWARE, "Firmware: "));
+-	sb_str(&b, "RadioFoundry\n");
++	sb_str(&b, "RF-FLEX\n");
++	sb_str(&b, "Base: RadioFoundry\n");	// RF-FLEX: a fork, based on RadioFoundry (FORKING.md)
+ 	if (RFOUNDRY_RELEASE[0] != '\0') {
+ 		sb_str(&b, TR(ABOUT_BODY_RELEASE, "Release: "));
+ 		sb_str(&b, RFOUNDRY_RELEASE);

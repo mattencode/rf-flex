@@ -1,0 +1,217 @@
+# RF-FLEX: builds the newest RadioFoundry main with the FLEX patches for the DM-1701 and publishes it as a release.
+# Runs every day and by hand (Actions > Build > Run workflow). Stops after a few seconds when the newest upstream commit
+# already has a release, unless "force" is set.
+name: Build
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream commit or branch (empty: main)"
+        required: false
+        default: ""
+      force:
+        description: "Build again when a release exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/RadioFoundry/radiofoundry.git
+  BOARD: dm1701
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # before anything is downloaded: a release with the newest upstream commit means there is nothing to do
+      - name: Check for a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref="${{ inputs.ref }}"
+          if [ -z "$ref" ] && [ "${{ inputs.force }}" != "true" ]; then
+            sha=$(git ls-remote "$UPSTREAM" refs/heads/main | cut -f1)
+            if gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' | grep -q -- "-${sha:0:8}$"; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "RadioFoundry ${sha:0:8} already has a release. Nothing to do."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Get RF-FLEX
+        if: steps.check.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          path: rfflex
+
+      - name: Get RadioFoundry
+        if: steps.check.outputs.skip == 'false'
+        id: up
+        run: |
+          ref="${{ inputs.ref }}"
+          if [ -z "$ref" ]; then
+            git clone -q --depth 1 "$UPSTREAM" rf
+          else
+            git clone -q --filter=blob:none "$UPSTREAM" rf
+            git -C rf checkout -q "$ref"
+          fi
+          cd rf
+          sha=$(git rev-parse HEAD)
+          date=$(git log -1 --format=%cs HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:8}" >> "$GITHUB_OUTPUT"
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          echo "subject=$(git log -1 --format=%s HEAD | tr -d '\"')" >> "$GITHUB_OUTPUT"
+          echo "tag=rf-flex-$date-${sha:0:8}" >> "$GITHUB_OUTPUT"
+
+      - name: Apply the FLEX patches
+        if: steps.check.outputs.skip == 'false'
+        working-directory: rf
+        run: |
+          git config user.name "RF-FLEX"
+          git config user.email "77672997+mattencode@users.noreply.github.com"
+          if ! ../rfflex/patches/apply.sh; then
+            git am --abort || true
+            echo "::error::The FLEX patches do not apply to RadioFoundry ${{ steps.up.outputs.short }}"
+            exit 1
+          fi
+          git log --oneline -9
+
+      - name: Get the submodules
+        if: steps.check.outputs.skip == 'false'
+        working-directory: rf
+        run: git submodule update --init --depth 1 --jobs 5
+
+      - name: Cache the compiler
+        if: steps.check.outputs.skip == 'false'
+        uses: actions/cache@v4
+        with:
+          path: ~/opt
+          key: arm-${{ hashFiles('rf/platform/stm32f4/platform.toml') }}
+
+      - name: Install the compiler
+        if: steps.check.outputs.skip == 'false'
+        working-directory: rf
+        run: tools/install-arm-toolchain.sh
+
+      # the tests that run the FLEX code: the decoder and the radio core with FLEX on
+      - name: Test FLEX on the host
+        if: steps.check.outputs.skip == 'false'
+        working-directory: rf/tests/host
+        run: |
+          sudo apt-get install -y -q zlib1g-dev > /dev/null
+          make -j"$(nproc)" flexTest radioCoreTestFlex
+          ./flexTest | tail -1
+          ./radioCoreTestFlex | tail -1
+
+      - name: Build the firmware
+        if: steps.check.outputs.skip == 'false'
+        id: build
+        working-directory: rf
+        run: |
+          make -j"$(nproc)" BOARD="$BOARD"
+          cc=$(make -s BOARD="$BOARD" print-cc)
+          size="${cc%gcc}size"
+          "$size" -A "build/$BOARD/rfoundry_$BOARD.elf" > ../size.txt
+          python3 - ../size.txt >> "$GITHUB_OUTPUT" <<'EOF'
+          import sys
+          sec = {}
+          for line in open(sys.argv[1]):
+              p = line.split()
+              if len(p) >= 3 and p[0].startswith("."):
+                  sec[p[0]] = int(p[1])
+          # flash: the application region, sectors 3-9 (0x0800C000 to 0x080C0000)
+          flash_total = 0x080C0000 - 0x0800C000
+          flash = sum(sec.get(s, 0) for s in (".isr_vector", ".text", ".rodata", ".data"))
+          ram_total = 128 * 1024 - 4
+          ram = sec.get(".data", 0) + sec.get(".bss", 0)
+          print("flash=%.1f" % (100.0 * flash / flash_total))
+          print("ram=%.1f" % (100.0 * ram / ram_total))
+          EOF
+
+      - name: Package the release
+        if: steps.check.outputs.skip == 'false'
+        working-directory: rf
+        run: |
+          tag="${{ steps.up.outputs.tag }}"
+          python3 tools/release.py --board "$BOARD" --version "$tag" --out ../dist
+          mkdir -p ../licenses
+          cp LICENSE AUTHORS CONTRIBUTORS LICENSES/*.txt ../licenses/
+          cp platform/stm32f4/THIRD_PARTY ../licenses/THIRD_PARTY-stm32f4
+          [ -f core/mbe/THIRD_PARTY ] && cp core/mbe/THIRD_PARTY ../licenses/THIRD_PARTY-mbe || true
+          # the radio reports the commit time of the patched commit: the editor's update notice compares it
+          python3 - "../dist/rfoundry-$BOARD-$tag.json" "$(git log -1 --format=%ct HEAD)" <<'EOF'
+          import json, sys
+          p, t = sys.argv[1], int(sys.argv[2])
+          m = json.load(open(p))
+          m["git_time"] = t
+          json.dump(m, open(p, "w"), indent=2)
+          EOF
+          (cd .. && zip -qr "dist/licenses-$tag.zip" licenses)
+
+      - name: Build the CPS site
+        if: steps.check.outputs.skip == 'false'
+        working-directory: rf
+        run: |
+          tag="${{ steps.up.outputs.tag }}"
+          python3 -m pip install -q -r site/requirements.txt
+          python3 ../rfflex/site/customize.py before .
+          mkdir -p ../fw && cp ../dist/rfoundry-*.bin ../dist/rfoundry-*.json ../fw/
+          python3 site/build.py --firmware ../fw --out ../site-out
+          python3 ../rfflex/site/customize.py after ../site-out "$tag"
+          cp -r ../licenses ../site-out/licenses
+          cat > ../site-out/rfflex-site.json <<EOF
+          {"tag": "$tag", "date": "${{ steps.up.outputs.date }}", "upstream": "${{ steps.up.outputs.sha }}",
+           "upstream_date": "${{ steps.up.outputs.date }}", "flash_percent": ${{ steps.build.outputs.flash }},
+           "ram_percent": ${{ steps.build.outputs.ram }}, "published": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+          EOF
+          (cd ../site-out && zip -qr "../dist/rf-flex-cps-site-$tag.zip" .)
+          (cd ../dist && sha256sum rfoundry-* "rf-flex-cps-site-$tag.zip" "licenses-$tag.zip" > SHA256SUMS)
+          ls -la ../dist
+
+      - name: Publish the release
+        if: steps.check.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.up.outputs.tag }}"
+          cat > notes.md <<EOF
+          RF-FLEX for the Baofeng DM-1701: RadioFoundry with FLEX paging receive (P2000, 169.650 MHz).
+
+          | | |
+          |---|---|
+          | RadioFoundry commit | [\`${{ steps.up.outputs.short }}\`](https://github.com/RadioFoundry/radiofoundry/commit/${{ steps.up.outputs.sha }}) (${{ steps.up.outputs.date }}) |
+          | Last upstream change | ${{ steps.up.outputs.subject }} |
+          | Flash | ${{ steps.build.outputs.flash }} % |
+          | RAM | ${{ steps.build.outputs.ram }} % |
+
+          The firmware does not contain the AMBE codec. An install keeps the codec on the radio.
+          Based on [RadioFoundry](https://github.com/radiofoundry/radiofoundry), MIT license. The licenses are in the licenses file.
+          EOF
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag; fi
+          gh release create "$tag" dist/* -R "$GITHUB_REPOSITORY" --title "RF-FLEX ${{ steps.up.outputs.date }} (${{ steps.up.outputs.short }})" \
+            --notes-file notes.md --latest
+
+      - name: Report a failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Build failed: RadioFoundry ${{ steps.up.outputs.short }}"
+          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The build of RadioFoundry \`${{ steps.up.outputs.sha }}\` with the FLEX patches failed. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. The previous release stays the newest."
+          fi

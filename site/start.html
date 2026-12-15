@@ -1,0 +1,31 @@
+<section class="wrap page-head">
+	<h1>RF-FLEX CPS</h1>
+	<p class="lead">RadioFoundry with FLEX paging receive for the Baofeng DM-1701.</p>
+</section>
+<section class="wrap section rfflex-start">
+	<div class="card rfflex-fw" aria-live="polite">
+		<h3>Firmware</h3>
+		<dl class="rfflex-facts">
+			<dt>On this computer</dt><dd id="fw-local">…</dd>
+			<dt>RadioFoundry</dt><dd id="fw-upstream">…</dd>
+			<dt>Memory</dt><dd id="fw-mem">…</dd>
+		</dl>
+		<p id="fw-state" class="rfflex-state"></p>
+		<p class="rfflex-actions"><button id="fw-check" class="btn" type="button">Get the Newest Firmware</button></p>
+	</div>
+	<div class="choice-grid rfflex-tasks">
+		<a class="choice" href="flash/index.html#update"><strong>⟳ Update the Radio</strong><span class="small muted">Put the newest RF-FLEX on your radio. Channels, settings and codec stay.</span></a>
+		<a class="choice" href="codeplug/index.html"><strong>✎ Codeplug</strong><span class="small muted">Read, edit and write channels, zones and contacts.</span></a>
+		<a class="choice" href="flash/index.html"><strong>⎘ Backup and More</strong><span class="small muted">Make or restore a backup, or install RF-FLEX for the first time.</span></a>
+	</div>
+</section>
+<style>
+.page-rfflex-start .page-head { padding-top: var(--space-5); }
+.rfflex-start { display: grid; gap: var(--space-4); }
+.rfflex-facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--space-1) var(--space-4); margin: 0 0 var(--space-3); }
+.rfflex-facts dt { color: var(--muted); }
+.rfflex-facts dd { margin: 0; }
+.rfflex-state:empty { display: none; }
+.rfflex-actions { margin: 0; }
+a.choice { text-decoration: none; color: inherit; }
+</style>

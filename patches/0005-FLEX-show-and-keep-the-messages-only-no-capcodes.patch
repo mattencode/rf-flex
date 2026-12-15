@@ -1,0 +1,511 @@
+From 3aee97123b703587c83b73c06be17a7aab336b31 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:12:18 +0100
+Subject: [PATCH 5/7] FLEX: show and keep the messages only, no capcodes
+
+The owner reads the messages, not who they went to. The service keeps
+the text once per frame, drops the instruction vectors and the group
+table; the read screen shows the age and the text; the banner says
+"Pager". The decoder still reads the capcodes (duplicates, groups).
+RAM -0.5 KB, CPU RAM -0.5 KB.
+---
+ core/flex/flex_svc.c       | 60 ++------------------------------------
+ core/flex/flex_svc.h       |  9 ++----
+ core/ui/lang/es.po         | 21 ++-----------
+ core/ui/lang/fr.po         | 21 ++-----------
+ core/ui/lang/it.po         | 21 ++-----------
+ core/ui/lang/zh.po         | 21 ++-----------
+ core/ui/ui_app.c           |  3 +-
+ core/ui/ui_flex.c          | 25 ++--------------
+ core/ui/ui_svc.h           |  2 +-
+ docs/spec/flex.md          | 19 ++++++------
+ tests/host/radioCoreTest.c | 12 ++++----
+ 11 files changed, 35 insertions(+), 179 deletions(-)
+
+diff --git a/core/flex/flex_svc.c b/core/flex/flex_svc.c
+index 3334ff01..68c2a834 100644
+--- a/core/flex/flex_svc.c
++++ b/core/flex/flex_svc.c
+@@ -25,65 +25,19 @@ static uint8_t head, count;
+ static uint32_t next_seq = 1;
+ static flex_status_t st;
+ 
+-// The temporary addresses (docs/spec/flex.md 5.5): who an instruction vector put in each, for which frame. The radio
+-// task's only
+-typedef struct {
+-	uint8_t frame;
+-	uint8_t n;
+-	bool more;
+-	uint32_t cap[FLEX_GROUP_MEMBERS];
+-} group_t;
+-static group_t groups[16] RFOUNDRY_CPU_RAM;
+-
+-static void assign(const flex_msg_t *m)
+-{
+-	group_t *g = &groups[m->group_addr & 0xFu];
+-	if (g->n == 0 || g->frame != m->group_frame) {
+-		g->n = 0;	// a new group: the old one's frame has passed
+-		g->more = false;
+-		g->frame = m->group_frame;
+-	}
+-	for (uint8_t i = 0; i < g->n; i++) {
+-		if (g->cap[i] == m->capcode) {
+-			return;
+-		}
+-	}
+-	if (g->n < FLEX_GROUP_MEMBERS) {
+-		g->cap[g->n++] = m->capcode;
+-	} else {
+-		g->more = true;
+-	}
+-}
+-
+ static void on_msg(const flex_msg_t *m, void *ctx)
+ {
+ 	(void)ctx;
+ 	if (m->type == FLEX_T_INSTRUCTION) {
+-		if (m->assign) {
+-			assign(m);	// no message of its own: the members of a group message to come
+-		}
+-		return;
+-	}
+-	// A group message: its members, when the assignment for this frame was heard
+-	group_t *g = NULL;
+-	if (m->group) {
+-		g = &groups[(m->capcode - FLEX_GROUP_BASE) & 0xFu];
+-		if (g->n == 0 || g->frame != m->frame) {
+-			g = NULL;
+-		}
++		return;		// a temporary address assignment: no message of its own
+ 	}
+ 	lock_fn();
+-	// The same text in the same frame to another capcode: one message, one more capcode
++	// The same text in the same frame to another capcode: the message is kept once
+ 	if (count > 0) {
+ 		flex_entry_t *e = &store[(uint8_t)(head + FLEX_STORE_N - 1u) % FLEX_STORE_N];
+ 		size_t n = m->len < FLEX_STORE_TEXT ? m->len : FLEX_STORE_TEXT;
+ 		if (e->cycle == m->cycle && e->frame == m->frame && e->type == m->type && e->len == n &&
+ 		    memcmp(e->text, m->text, n) == 0) {
+-			if (e->ncap < FLEX_STORE_CAPS) {
+-				e->capcode[e->ncap++] = m->capcode;
+-			} else {
+-				e->flags |= FLEX_F_MORE_CAPS;
+-			}
+ 			unlock_fn();
+ 			return;
+ 		}
+@@ -92,22 +46,12 @@ static void on_msg(const flex_msg_t *m, void *ctx)
+ 	memset(e, 0, sizeof(*e));
+ 	e->seq = next_seq++;
+ 	e->ms = feed_ms;
+-	e->capcode[0] = m->capcode;
+-	e->ncap = 1;
+ 	e->type = m->type;
+ 	e->cycle = m->cycle;
+ 	e->frame = m->frame;
+ 	e->flags = (uint8_t)((m->group ? FLEX_F_GROUP : 0u) | (m->damaged ? FLEX_F_DAMAGED : 0u) |
+ 		(m->continued ? FLEX_F_CONTINUED : 0u) | (m->fragment ? FLEX_F_FRAGMENT : 0u) |
+ 		(m->len > FLEX_STORE_TEXT ? FLEX_F_CUT : 0u));
+-	if (g != NULL) {
+-		memcpy(&e->capcode[1], g->cap, g->n * sizeof g->cap[0]);
+-		e->ncap = (uint8_t)(1u + g->n);
+-		if (g->more) {
+-			e->flags |= FLEX_F_MORE_CAPS;
+-		}
+-		g->n = 0;	// used: the temporary address is free again
+-	}
+ 	e->len = (uint8_t)(m->len < FLEX_STORE_TEXT ? m->len : FLEX_STORE_TEXT);
+ 	memcpy(e->text, m->text, e->len);
+ 	e->text[e->len] = 0;
+diff --git a/core/flex/flex_svc.h b/core/flex/flex_svc.h
+index 1b07a09a..dd99f8d8 100644
+--- a/core/flex/flex_svc.h
++++ b/core/flex/flex_svc.h
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 André
+ // The pager service (docs/spec/flex.md 6): the decoder fed from the radio task, and the last messages for the UI and
+-// the debug link. One message is kept once with every capcode that got it in the same frame; a group message (to a
+-// temporary address) lists the group address first, then the capcodes the frame before assigned to it. Messages are in RAM only
++// the debug link. A message is kept by its text only, once per frame however many capcodes got it (the user reads
++// the messages, not who they went to). Messages are in RAM only
+ // (gone at power off). The radio task writes, any task reads, each copy under the lock flex_set_lock installs.
+ #ifndef RFOUNDRY_FLEX_SVC_H
+ #define RFOUNDRY_FLEX_SVC_H
+@@ -13,23 +13,18 @@
+ 
+ #define FLEX_STORE_N		12u	// messages kept, the newest first
+ #define FLEX_STORE_TEXT		160u	// characters of a message kept (P2000's are rarely half that)
+-#define FLEX_STORE_CAPS		8u	// capcodes kept per message (a group: its address and 7 members)
+-#define FLEX_GROUP_MEMBERS	(FLEX_STORE_CAPS - 1u)
+ 
+ enum {
+ 	FLEX_F_GROUP		= 1u << 0,	// sent to a temporary (group) address
+ 	FLEX_F_DAMAGED		= 1u << 1,	// a word was not correctable: '?' in the text
+ 	FLEX_F_CONTINUED	= 1u << 2,	// more of it follows in a later frame
+ 	FLEX_F_FRAGMENT		= 1u << 3,	// a later part of a message
+-	FLEX_F_MORE_CAPS	= 1u << 4,	// more capcodes got it than are kept
+ 	FLEX_F_CUT		= 1u << 5,	// the text was longer than FLEX_STORE_TEXT
+ };
+ 
+ typedef struct {
+ 	uint32_t seq;			// 1, 2, ... in order of arrival (0: none)
+ 	uint32_t ms;			// when it was received (hal_millis)
+-	uint32_t capcode[FLEX_STORE_CAPS];
+-	uint8_t ncap;
+ 	uint8_t type;			// flex_type_t
+ 	uint8_t cycle, frame;
+ 	uint8_t flags;			// FLEX_F_*
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index c2f35ae1..7693e932 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -217,9 +217,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "Mensaje APRS de "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "FLEX_BANNER_PAGE_FOR"
+-msgid "Page "
++#: core/ui/ui_app.c core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
+ msgstr ""
+ 
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+@@ -1452,11 +1452,6 @@ msgctxt "FLEX_BODY_FRAMES"
+ msgid "Listening. Frames "
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c core/ui/ui_menus.c
+-msgctxt "FLEX_TITLE_PAGER"
+-msgid "Pager"
+-msgstr ""
+-
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_EMPTY_NO_PAGES"
+ msgid "No pages yet"
+@@ -1467,16 +1462,6 @@ msgctxt "FLEX_BODY_GONE"
+ msgid "No longer kept"
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_FRAME"
+-msgid ", frame "
+-msgstr ""
+-
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_GROUP"
+-msgid " (group):"
+-msgstr ""
+-
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 2ea17688..9d4d1247 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -217,9 +217,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "Message APRS de "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "FLEX_BANNER_PAGE_FOR"
+-msgid "Page "
++#: core/ui/ui_app.c core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
+ msgstr ""
+ 
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+@@ -1452,11 +1452,6 @@ msgctxt "FLEX_BODY_FRAMES"
+ msgid "Listening. Frames "
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c core/ui/ui_menus.c
+-msgctxt "FLEX_TITLE_PAGER"
+-msgid "Pager"
+-msgstr ""
+-
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_EMPTY_NO_PAGES"
+ msgid "No pages yet"
+@@ -1467,16 +1462,6 @@ msgctxt "FLEX_BODY_GONE"
+ msgid "No longer kept"
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_FRAME"
+-msgid ", frame "
+-msgstr ""
+-
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_GROUP"
+-msgid " (group):"
+-msgstr ""
+-
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 03ae1a49..ace0d0de 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -217,9 +217,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "Messaggio APRS da "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "FLEX_BANNER_PAGE_FOR"
+-msgid "Page "
++#: core/ui/ui_app.c core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
+ msgstr ""
+ 
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+@@ -1452,11 +1452,6 @@ msgctxt "FLEX_BODY_FRAMES"
+ msgid "Listening. Frames "
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c core/ui/ui_menus.c
+-msgctxt "FLEX_TITLE_PAGER"
+-msgid "Pager"
+-msgstr ""
+-
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_EMPTY_NO_PAGES"
+ msgid "No pages yet"
+@@ -1467,16 +1462,6 @@ msgctxt "FLEX_BODY_GONE"
+ msgid "No longer kept"
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_FRAME"
+-msgid ", frame "
+-msgstr ""
+-
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_GROUP"
+-msgid " (group):"
+-msgstr ""
+-
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 8a85581e..66f8b25d 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -219,9 +219,9 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "APRS 信息来自 "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "FLEX_BANNER_PAGE_FOR"
+-msgid "Page "
++#: core/ui/ui_app.c core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
+ msgstr ""
+ 
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+@@ -1454,11 +1454,6 @@ msgctxt "FLEX_BODY_FRAMES"
+ msgid "Listening. Frames "
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c core/ui/ui_menus.c
+-msgctxt "FLEX_TITLE_PAGER"
+-msgid "Pager"
+-msgstr ""
+-
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_EMPTY_NO_PAGES"
+ msgid "No pages yet"
+@@ -1469,16 +1464,6 @@ msgctxt "FLEX_BODY_GONE"
+ msgid "No longer kept"
+ msgstr ""
+ 
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_FRAME"
+-msgid ", frame "
+-msgstr ""
+-
+-#: core/ui/ui_flex.c
+-msgctxt "FLEX_BODY_GROUP"
+-msgid " (group):"
+-msgstr ""
+-
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index a1cb5cb3..d67c2774 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -736,8 +736,7 @@ static void handle_event(const ui_event_t *ev)
+ #endif
+ #if CONFIG_FLEX
+ 	case UI_EV_FLEX_MESSAGE:
+-		sb_str(&b, TR(FLEX_BANNER_PAGE_FOR, "Page "));
+-		sb_u32(&b, ev->id, 7);
++		sb_str(&b, TR(FLEX_TITLE_PAGER, "Pager"));
+ 		banner(UI_BANNER_FLEX, false, 0, title, ev->text);
+ 		if (ui_st.message_tone)
+ 			ui_svc_beep(UI_BEEP_MESSAGE);
+diff --git a/core/ui/ui_flex.c b/core/ui/ui_flex.c
+index 52bdadb6..6499c031 100644
+--- a/core/ui/ui_flex.c
++++ b/core/ui/ui_flex.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 André
+ // Tools > Pager (docs/spec/flex.md 7): the FLEX pages heard on the pager channel, newest first, and one page's whole
+-// text. A new page raises a banner (# opens the list)
++// text, without capcodes. A new page raises a banner (# opens the list)
+ #include <string.h>
+ #include "config.h"
+ 
+@@ -32,7 +32,6 @@ void ui_svc_flex_poll(void)
+ 	ui_event_t ev;
+ 	memset(&ev, 0, sizeof ev);
+ 	ev.kind = UI_EV_FLEX_MESSAGE;
+-	ev.id = e.capcode[0];
+ 	strncpy(ev.text, e.text, sizeof ev.text - 1);
+ 	ui_notify(&ev);
+ }
+@@ -112,14 +111,14 @@ const ui_scr_def_t ui_flex_screen = {
+ // --- One page ---
+ 
+ static uint16_t read_first, read_max;
+-static char read_buf[FLEX_STORE_TEXT + 140];
++static char read_buf[FLEX_STORE_TEXT + 40];
+ 
+ static void read_enter(void)
+ {
+ 	read_first = 0;
+ }
+ 
+-// "14m ago, frame 4.010", the capcodes ("group" when a temporary address), then the text
++// "14m ago", then the text
+ static const char *read_body(void)
+ {
+ 	flex_entry_t e;
+@@ -129,24 +128,6 @@ static const char *read_body(void)
+ 	sbuf_t b;
+ 	sb_init(&b, read_buf, sizeof read_buf);
+ 	sb_age_long(&b, ui_st.now_ms - e.ms);
+-	sb_str(&b, TR(FLEX_BODY_FRAME, ", frame "));
+-	sb_u32(&b, e.cycle, 1);
+-	sb_chr(&b, '.');
+-	sb_u32(&b, e.frame, 3);
+-	sb_chr(&b, '\n');
+-	// A group message: "2029570 (group): 0126999 0220189", its address and the members heard for it
+-	for (uint8_t i = 0; i < e.ncap; i++) {
+-		if (i != 0) {
+-			sb_chr(&b, ' ');
+-		}
+-		sb_u32(&b, e.capcode[i], 7);
+-		if (i == 0 && (e.flags & FLEX_F_GROUP)) {
+-			sb_str(&b, TR(FLEX_BODY_GROUP, " (group):"));
+-		}
+-	}
+-	if (e.flags & FLEX_F_MORE_CAPS) {
+-		sb_str(&b, " +");
+-	}
+ 	sb_chr(&b, '\n');
+ 	sb_str(&b, e.len != 0 ? e.text : type_text(e.type));
+ 	if (e.flags & (FLEX_F_CONTINUED | FLEX_F_CUT)) {
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 11f7b75e..0842ef80 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -514,7 +514,7 @@ typedef enum {
+ 				// says why
+ 	UI_EV_CODEPLUG_FOREIGN,	// a codeplug write is held: ask what to do with another firmware's codeplug
+ 	UI_EV_APRS_MESSAGE,	// an APRS message addressed to us: name = sender callsign, text = message text
+-	UI_EV_FLEX_MESSAGE,	// a FLEX page (CONFIG_FLEX): id = its first capcode, text = its start
++	UI_EV_FLEX_MESSAGE,	// a FLEX page (CONFIG_FLEX): text = its start
+ } ui_event_kind_t;
+ 
+ typedef struct {
+diff --git a/docs/spec/flex.md b/docs/spec/flex.md
+index 57b757cb..8a3129e7 100644
+--- a/docs/spec/flex.md
++++ b/docs/spec/flex.md
+@@ -128,9 +128,8 @@ Instruction vector (type 1), checked on P2000 (temporary addresses 2 and 6, fram
+ | 10-16 | the frame of the group message |
+ | 17-20 | the temporary address (0-15) |
+ 
+-P2000 sends the assignments in the frame before the group message. The service keeps, per temporary address, the
+-frame and up to 7 capcodes. A group message in that frame lists the group address, then those capcodes, and frees
+-the temporary address. An assignment for another frame starts the group over.
++P2000 sends the assignments in the frame before the group message. The decoder hands them out with these fields
++(`flexTest --raw` prints them). The service drops them: it shows no capcodes (6.2).
+ 
+ ## 6. On the radio
+ 
+@@ -150,25 +149,25 @@ While the decoder runs, the poll does no squelch or DMR work (as for the air int
+ 
+ ### 6.2 The service (`core/flex/flex_svc.c`)
+ 
+-The last 12 messages in RAM, newest first, text cut at 160 characters. The same text in the same frame to more
+-capcodes is one message with up to 8 capcodes. A group message keeps its address and up to 7 members (5.5). Copies go out under the lock `flex_set_lock` installs (the radio
++The last 12 messages in RAM, newest first, text cut at 160 characters. The radio keeps and shows the text only, no
++capcodes (the owner's choice). The same text in the same frame to more capcodes is one message. Copies go out under the lock `flex_set_lock` installs (the radio
+ task's scheduler hold).
+ 
+ ### 6.3 Memory (an STM32F4 build)
+ 
+ | | Bytes |
+ |---|---|
+-| Flash | about 5.0 KB |
+-| RAM | about 2.9 KB (the messages, the read screen's text) |
+-| CPU RAM (CCM) | about 1.7 KB (the decoder, the tap read buffer, the 16 temporary addresses) |
++| Flash | about 4.6 KB |
++| RAM | about 2.5 KB (the messages, the read screen's text) |
++| CPU RAM (CCM) | about 1.2 KB (the decoder, the tap read buffer) |
+ 
+ ## 7. UI
+ 
+ | Where | What |
+ |---|---|
+ | Tools > Pager | the messages: text and age. Above: listening or not, frames read, the last frame's age |
+-| OK on a message | its age, cycle.frame, capcodes ("group" for a temporary address), the whole text |
+-| A new message | a banner "Page <capcode>" with its start, the message tone. # opens Tools > Pager |
++| OK on a message | its age, then the whole text |
++| A new message | a banner "Pager" with its start, the message tone. # opens Tools > Pager |
+ 
+ ## 8. Tests
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 367ec3dd..123f43d9 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1633,7 +1633,7 @@ static void test_tx(void)
+ static void test_flex(void)
+ {
+ 	// Frame 7: two pages to two capcodes with the same text, one more, and two capcodes put in temporary address 2
+-	// for frame 8. Frame 8: the group message (as P2000 sent one, 2026-12-08)
++	// for frame 8 (no message of their own). Frame 8: the group message (as P2000 sent one, 2026-12-08)
+ 	static const page_t pages[] = {
+ 		{ 1420059u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false, 0, 0 },
+ 		{ 1420060u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false, 0, 0 },
+@@ -1671,12 +1671,10 @@ static void test_flex(void)
+ 	poll_for(4500);		// a frame is 1.875 s
+ 	CHECK(flex_svc_count() == 3);
+ 	flex_entry_t e;
+-	CHECK(flex_svc_get(2, &e) && e.ncap == 2 && e.capcode[0] == 1420059u && e.capcode[1] == 1420060u &&
+-	      strcmp(e.text, "A1 Brand Genemuiden") == 0 && e.cycle == 2 && e.frame == 7);
+-	CHECK(flex_svc_get(1, &e) && e.ncap == 1 && e.capcode[0] == 123456u && strcmp(e.text, "Test") == 0);
+-	// The group: its address, then the members frame 7 assigned
+-	CHECK(flex_svc_get(0, &e) && e.ncap == 3 && e.capcode[0] == FLEX_GROUP_BASE + 2u && e.capcode[1] == 126999u &&
+-	      e.capcode[2] == 220189u && (e.flags & FLEX_F_GROUP) && strcmp(e.text, "A2 Rit 123456 Genemuiden") == 0);
++	// The same text to two capcodes is one message; the assignments are none; the group message is one
++	CHECK(flex_svc_get(2, &e) && strcmp(e.text, "A1 Brand Genemuiden") == 0 && e.cycle == 2 && e.frame == 7);
++	CHECK(flex_svc_get(1, &e) && strcmp(e.text, "Test") == 0);
++	CHECK(flex_svc_get(0, &e) && (e.flags & FLEX_F_GROUP) && strcmp(e.text, "A2 Rit 123456 Genemuiden") == 0);
+ 	flex_svc_status(&st);
+ 	CHECK(st.dec.frames == 2 && st.last_frame_ms != 0);
+ 

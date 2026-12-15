@@ -1,0 +1,503 @@
+From 10fe28316423b1338667322b27ad8a1417b7244e Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:58:14 +0100
+Subject: [PATCH 4/7] FLEX: group members from instruction vectors; empty
+ frames are no error
+
+Checked on three P2000 recordings (2026-12-08): an instruction vector
+(type 1) holds the instruction (bits 7-9, 0: assign), the frame of the
+group message (10-16) and the temporary address (17-20). The service
+keeps the capcodes per temporary address and lists them after the
+group address, as multimon-ng does. A block information word whose
+vector field starts at the address field is a frame with no addresses.
+---
+ core/flex/flex.h           |  6 ++++-
+ core/flex/flex_dec.c       | 10 +++++++-
+ core/flex/flex_svc.c       | 51 +++++++++++++++++++++++++++++++++++++-
+ core/flex/flex_svc.h       |  6 +++--
+ core/ui/lang/es.po         |  2 +-
+ core/ui/lang/fr.po         |  2 +-
+ core/ui/lang/it.po         |  2 +-
+ core/ui/lang/zh.po         |  2 +-
+ core/ui/ui_flex.c          |  9 ++++---
+ docs/spec/flex.md          | 39 ++++++++++++++++++-----------
+ tests/host/flexTest.c      | 20 +++++++++++----
+ tests/host/flex_enc.h      |  8 ++++++
+ tests/host/radioCoreTest.c | 29 +++++++++++++++-------
+ 13 files changed, 144 insertions(+), 42 deletions(-)
+
+diff --git a/core/flex/flex.h b/core/flex/flex.h
+index 56750693..0ee383ed 100644
+--- a/core/flex/flex.h
++++ b/core/flex/flex.h
+@@ -15,13 +15,14 @@
+ 
+ #define FLEX_BAUD		1600u
+ #define FLEX_WORDS		88u		// code words in one phase of a frame at 1600 bit/s (11 blocks of 8)
++#define FLEX_GROUP_BASE		2029568u	// capcode of temporary address 0 (0x1F7800 less 32768)
+ #define FLEX_TEXT_MAX		260u		// characters in one message: 87 words of 3 at most, less its header
+ #define FLEX_FILTER_MAX		32u		// symbol filter length limit: one symbol at 51.2 kHz
+ 
+ // Message types: the vector word's type field (docs/spec/flex.md 5.4)
+ typedef enum {
+ 	FLEX_T_SECURE		= 0,
+-	FLEX_T_INSTRUCTION	= 1,	// short instruction (temporary address assignment): no text
++	FLEX_T_INSTRUCTION	= 1,	// short instruction: assigns a temporary (group) address to the capcode
+ 	FLEX_T_TONE		= 2,	// short message / tone only
+ 	FLEX_T_NUMERIC		= 3,
+ 	FLEX_T_SPECIAL_NUMERIC	= 4,
+@@ -39,6 +40,9 @@ typedef struct {
+ 	bool continued;		// the message goes on in a later frame (its C bit)
+ 	bool fragment;		// a later fragment of a message (no signature character)
+ 	bool damaged;		// a word of the message could not be corrected; its characters are '?'
++	uint8_t group_addr;	// FLEX_T_INSTRUCTION: the temporary address assigned (0-15: capcode 2029568 + it) ...
++	uint8_t group_frame;	// ... for the group message in this frame (0-127)
++	bool assign;		// FLEX_T_INSTRUCTION: it is a temporary address assignment (instruction 0)
+ 	uint16_t len;		// characters in text
+ 	char text[FLEX_TEXT_MAX + 1];
+ } flex_msg_t;
+diff --git a/core/flex/flex_dec.c b/core/flex/flex_dec.c
+index c39a5f30..b92293bf 100644
+--- a/core/flex/flex_dec.c
++++ b/core/flex/flex_dec.c
+@@ -362,10 +362,11 @@ static void parse(flex_dec_t *d)
+ 	}
+ 	unsigned a0 = (((uint32_t)biw >> 8) & 3u) + 1u;	// the block information words before the addresses
+ 	unsigned v0 = ((uint32_t)biw >> 10) & 0x3Fu;	// the first vector word
+-	if (v0 <= a0 || v0 >= FLEX_WORDS) {
++	if (v0 < a0 || v0 >= FLEX_WORDS) {
+ 		d->stats.biw_bad++;
+ 		return;
+ 	}
++	// v0 == a0: a frame with no addresses (P2000 sends many)
+ 	for (unsigned i = a0; i < v0; i++) {
+ 		int32_t a = word(d, i);
+ 		unsigned vi = v0 + (i - a0);
+@@ -390,6 +391,13 @@ static void parse(flex_dec_t *d)
+ 		unsigned start = ((uint32_t)v >> 7) & 0x7Fu;
+ 		unsigned len = ((uint32_t)v >> 14) & 0x7Fu;
+ 		switch (m->type) {
++		case FLEX_T_INSTRUCTION:
++			// Bits 7-9 the instruction (0: temporary address assignment), 10-16 the frame of the group
++			// message, 17-20 the temporary address (checked on P2000, 2026-12-08)
++			m->assign = (((uint32_t)v >> 7) & 7u) == 0;
++			m->group_frame = (uint8_t)(((uint32_t)v >> 10) & 0x7Fu);
++			m->group_addr = (uint8_t)(((uint32_t)v >> 17) & 0xFu);
++			break;
+ 		case FLEX_T_ALPHA:
+ 			alpha(d, m, start, len);
+ 			break;
+diff --git a/core/flex/flex_svc.c b/core/flex/flex_svc.c
+index 7d32b695..3334ff01 100644
+--- a/core/flex/flex_svc.c
++++ b/core/flex/flex_svc.c
+@@ -25,11 +25,52 @@ static uint8_t head, count;
+ static uint32_t next_seq = 1;
+ static flex_status_t st;
+ 
++// The temporary addresses (docs/spec/flex.md 5.5): who an instruction vector put in each, for which frame. The radio
++// task's only
++typedef struct {
++	uint8_t frame;
++	uint8_t n;
++	bool more;
++	uint32_t cap[FLEX_GROUP_MEMBERS];
++} group_t;
++static group_t groups[16] RFOUNDRY_CPU_RAM;
++
++static void assign(const flex_msg_t *m)
++{
++	group_t *g = &groups[m->group_addr & 0xFu];
++	if (g->n == 0 || g->frame != m->group_frame) {
++		g->n = 0;	// a new group: the old one's frame has passed
++		g->more = false;
++		g->frame = m->group_frame;
++	}
++	for (uint8_t i = 0; i < g->n; i++) {
++		if (g->cap[i] == m->capcode) {
++			return;
++		}
++	}
++	if (g->n < FLEX_GROUP_MEMBERS) {
++		g->cap[g->n++] = m->capcode;
++	} else {
++		g->more = true;
++	}
++}
++
+ static void on_msg(const flex_msg_t *m, void *ctx)
+ {
+ 	(void)ctx;
+ 	if (m->type == FLEX_T_INSTRUCTION) {
+-		return;		// a temporary address assignment: no message of its own (docs/spec/flex.md 5.5)
++		if (m->assign) {
++			assign(m);	// no message of its own: the members of a group message to come
++		}
++		return;
++	}
++	// A group message: its members, when the assignment for this frame was heard
++	group_t *g = NULL;
++	if (m->group) {
++		g = &groups[(m->capcode - FLEX_GROUP_BASE) & 0xFu];
++		if (g->n == 0 || g->frame != m->frame) {
++			g = NULL;
++		}
+ 	}
+ 	lock_fn();
+ 	// The same text in the same frame to another capcode: one message, one more capcode
+@@ -59,6 +100,14 @@ static void on_msg(const flex_msg_t *m, void *ctx)
+ 	e->flags = (uint8_t)((m->group ? FLEX_F_GROUP : 0u) | (m->damaged ? FLEX_F_DAMAGED : 0u) |
+ 		(m->continued ? FLEX_F_CONTINUED : 0u) | (m->fragment ? FLEX_F_FRAGMENT : 0u) |
+ 		(m->len > FLEX_STORE_TEXT ? FLEX_F_CUT : 0u));
++	if (g != NULL) {
++		memcpy(&e->capcode[1], g->cap, g->n * sizeof g->cap[0]);
++		e->ncap = (uint8_t)(1u + g->n);
++		if (g->more) {
++			e->flags |= FLEX_F_MORE_CAPS;
++		}
++		g->n = 0;	// used: the temporary address is free again
++	}
+ 	e->len = (uint8_t)(m->len < FLEX_STORE_TEXT ? m->len : FLEX_STORE_TEXT);
+ 	memcpy(e->text, m->text, e->len);
+ 	e->text[e->len] = 0;
+diff --git a/core/flex/flex_svc.h b/core/flex/flex_svc.h
+index 53a03a9c..1b07a09a 100644
+--- a/core/flex/flex_svc.h
++++ b/core/flex/flex_svc.h
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 André
+ // The pager service (docs/spec/flex.md 6): the decoder fed from the radio task, and the last messages for the UI and
+-// the debug link. One message is kept once with every capcode that got it in the same frame. Messages are in RAM only
++// the debug link. One message is kept once with every capcode that got it in the same frame; a group message (to a
++// temporary address) lists the group address first, then the capcodes the frame before assigned to it. Messages are in RAM only
+ // (gone at power off). The radio task writes, any task reads, each copy under the lock flex_set_lock installs.
+ #ifndef RFOUNDRY_FLEX_SVC_H
+ #define RFOUNDRY_FLEX_SVC_H
+@@ -12,7 +13,8 @@
+ 
+ #define FLEX_STORE_N		12u	// messages kept, the newest first
+ #define FLEX_STORE_TEXT		160u	// characters of a message kept (P2000's are rarely half that)
+-#define FLEX_STORE_CAPS		6u	// capcodes kept per message
++#define FLEX_STORE_CAPS		8u	// capcodes kept per message (a group: its address and 7 members)
++#define FLEX_GROUP_MEMBERS	(FLEX_STORE_CAPS - 1u)
+ 
+ enum {
+ 	FLEX_F_GROUP		= 1u << 0,	// sent to a temporary (group) address
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 5fb61fbb..c2f35ae1 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -1474,7 +1474,7 @@ msgstr ""
+ 
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_BODY_GROUP"
+-msgid " (group)"
++msgid " (group):"
+ msgstr ""
+ 
+ #: core/ui/ui_gps.c
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 7c0aaeee..2ea17688 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -1474,7 +1474,7 @@ msgstr ""
+ 
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_BODY_GROUP"
+-msgid " (group)"
++msgid " (group):"
+ msgstr ""
+ 
+ #: core/ui/ui_gps.c
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index e8242712..03ae1a49 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -1474,7 +1474,7 @@ msgstr ""
+ 
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_BODY_GROUP"
+-msgid " (group)"
++msgid " (group):"
+ msgstr ""
+ 
+ #: core/ui/ui_gps.c
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 64212183..8a85581e 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -1476,7 +1476,7 @@ msgstr ""
+ 
+ #: core/ui/ui_flex.c
+ msgctxt "FLEX_BODY_GROUP"
+-msgid " (group)"
++msgid " (group):"
+ msgstr ""
+ 
+ #: core/ui/ui_gps.c
+diff --git a/core/ui/ui_flex.c b/core/ui/ui_flex.c
+index ff5b4869..52bdadb6 100644
+--- a/core/ui/ui_flex.c
++++ b/core/ui/ui_flex.c
+@@ -112,7 +112,7 @@ const ui_scr_def_t ui_flex_screen = {
+ // --- One page ---
+ 
+ static uint16_t read_first, read_max;
+-static char read_buf[FLEX_STORE_TEXT + 120];
++static char read_buf[FLEX_STORE_TEXT + 140];
+ 
+ static void read_enter(void)
+ {
+@@ -134,18 +134,19 @@ static const char *read_body(void)
+ 	sb_chr(&b, '.');
+ 	sb_u32(&b, e.frame, 3);
+ 	sb_chr(&b, '\n');
++	// A group message: "2029570 (group): 0126999 0220189", its address and the members heard for it
+ 	for (uint8_t i = 0; i < e.ncap; i++) {
+ 		if (i != 0) {
+ 			sb_chr(&b, ' ');
+ 		}
+ 		sb_u32(&b, e.capcode[i], 7);
++		if (i == 0 && (e.flags & FLEX_F_GROUP)) {
++			sb_str(&b, TR(FLEX_BODY_GROUP, " (group):"));
++		}
+ 	}
+ 	if (e.flags & FLEX_F_MORE_CAPS) {
+ 		sb_str(&b, " +");
+ 	}
+-	if (e.flags & FLEX_F_GROUP) {
+-		sb_str(&b, TR(FLEX_BODY_GROUP, " (group)"));
+-	}
+ 	sb_chr(&b, '\n');
+ 	sb_str(&b, e.len != 0 ? e.text : type_text(e.type));
+ 	if (e.flags & (FLEX_F_CONTINUED | FLEX_F_CUT)) {
+diff --git a/docs/spec/flex.md b/docs/spec/flex.md
+index fe83242d..57b757cb 100644
+--- a/docs/spec/flex.md
++++ b/docs/spec/flex.md
+@@ -11,8 +11,9 @@ Sources: the public descriptions of FLEX (the MIT-licensed `pagerenc` encoder, t
+ the Virginia Tech FLEX decoder thesis, Motorola patents). No GPL code was read. multimon-ng was used only as a
+ binary, to check the test signals.
+ 
+-Status: host tested. **Not yet checked on a radio or on a real P2000 recording.** Items marked "unverified" follow
+-from the sources and from the test signal that multimon-ng accepts, not from real traffic.
++Status: host tested, and checked on two P2000 recordings (RTL-SDR IQ at 1.024 MHz, FM demodulated to 8 kHz,
++2026-12-08): the same messages, capcodes and group members as multimon-ng. **Not yet checked on a radio.** Items
++marked "unverified" are not in those recordings.
+ 
+ ## 1. Demodulator (`core/flex/flex_dec.c`)
+ 
+@@ -44,8 +45,8 @@ counted (`other_speed`) and skipped. Then 16 bits (the rest of inverted A) are s
+ 
+ ### 2.2 Polarity
+ 
+-The data after sync 1 has the opposite sense of sync 1 (multimon-ng accepts the test signal only this way;
+-unverified on air). The decoder reads the frame information word in the sense that this rule gives. If the checksum
++The data after sync 1 has the opposite sense of sync 1 (checked on P2000: sync 1 came inverted, the data as
++sliced). The decoder reads the frame information word in the sense that this rule gives. If the checksum
+ fails, it tries the other sense. The sense that works is kept for the frame.
+ 
+ ### 2.3 Frame information word
+@@ -77,7 +78,6 @@ Frame information, block information and vector words: the six nibbles of the 21
+ - Speeds other than 1600 bit/s 2-level, phases B to D.
+ - Long addresses (two address words). They are skipped.
+ - Date and time in the block information words.
+-- Group membership (5.5).
+ - Joining fragments of one message over frames.
+ 
+ ## 5. Fields
+@@ -88,7 +88,7 @@ Frame information, block information and vector words: the six nibbles of the 21
+ |---|---|
+ | 0-3 | checksum |
+ | 8-9 | extra block information words: the address field starts at word 1 + this |
+-| 10-15 | the first vector word |
++| 10-15 | the first vector word. Equal to the address start: a frame with no addresses (P2000 sends many) |
+ 
+ ### 5.2 Addresses and vectors
+ 
+@@ -100,7 +100,7 @@ Address word i (from the address start up to the first vector word) has its vect
+ | Range | Meaning |
+ |---|---|
+ | 0x008001-0x1F7FFE | short address: capcode = address - 0x8000 |
+-| 0x1F7800-0x1F780F (capcodes 2029568-2029583) | temporary address: a group message (unverified) |
++| 0x1F7800-0x1F780F (capcodes 2029568-2029583) | temporary address: a group message (checked on P2000) |
+ | others | long address word, idle (0, 0x1FFFFF) or reserved: skipped |
+ 
+ ### 5.4 Vector word
+@@ -120,8 +120,17 @@ text. ETX (0x03) ends the text. Control characters become spaces.
+ 
+ Numeric: 4-bit digits from the first message word, table "0123456789 U -][" (unverified).
+ 
+-Instruction vectors (type 1) assign temporary addresses to pagers. The layout is not known yet. The decoder hands
+-them out; the service drops them.
++Instruction vector (type 1), checked on P2000 (temporary addresses 2 and 6, frames 32 and 119):
++
++| Bits | Field |
++|---|---|
++| 7-9 | instruction: 0 assigns a temporary address |
++| 10-16 | the frame of the group message |
++| 17-20 | the temporary address (0-15) |
++
++P2000 sends the assignments in the frame before the group message. The service keeps, per temporary address, the
++frame and up to 7 capcodes. A group message in that frame lists the group address, then those capcodes, and frees
++the temporary address. An assignment for another frame starts the group over.
+ 
+ ## 6. On the radio
+ 
+@@ -142,16 +151,16 @@ While the decoder runs, the poll does no squelch or DMR work (as for the air int
+ ### 6.2 The service (`core/flex/flex_svc.c`)
+ 
+ The last 12 messages in RAM, newest first, text cut at 160 characters. The same text in the same frame to more
+-capcodes is one message with up to 6 capcodes. Copies go out under the lock `flex_set_lock` installs (the radio
++capcodes is one message with up to 8 capcodes. A group message keeps its address and up to 7 members (5.5). Copies go out under the lock `flex_set_lock` installs (the radio
+ task's scheduler hold).
+ 
+ ### 6.3 Memory (an STM32F4 build)
+ 
+ | | Bytes |
+ |---|---|
+-| Flash | about 4.7 KB |
+-| RAM | about 2.8 KB (the messages, the read screen's text) |
+-| CPU RAM (CCM) | about 1.2 KB (the decoder, the tap read buffer) |
++| Flash | about 5.0 KB |
++| RAM | about 2.9 KB (the messages, the read screen's text) |
++| CPU RAM (CCM) | about 1.7 KB (the decoder, the tap read buffer, the 16 temporary addresses) |
+ 
+ ## 7. UI
+ 
+@@ -172,6 +181,6 @@ task's scheduler hold).
+ 
+ ## 9. Open
+ 
+-1. A real P2000 recording through `flexTest --raw`: polarity rule, signature, group messages.
++1. Done: two P2000 recordings agree with multimon-ng (polarity, signature, empty frames, groups).
+ 2. On the radio: the tap's level at ±4.8 kHz deviation (25 kHz and 12.5 kHz channel), sensitivity.
+-3. Instruction vectors: group members.
++3. A group with more than 7 members ("+"), messages over more frames, numeric pages: not in the recordings.
+diff --git a/tests/host/flexTest.c b/tests/host/flexTest.c
+index 3641f072..f1550073 100644
+--- a/tests/host/flexTest.c
++++ b/tests/host/flexTest.c
+@@ -42,6 +42,11 @@ static void print_msg(const flex_msg_t *m, void *ctx)
+ {
+ 	(void)ctx;
+ 	static const char *types[] = { "SEC", "INS", "TON", "NUM", "SNM", "ALN", "BIN", "NNM" };
++	if (m->type == FLEX_T_INSTRUCTION) {
++		printf("FLEX|%02u.%03u|%09u|INS|%s %09u frame %03u\n", m->cycle, m->frame, (unsigned)m->capcode,
++		       m->assign ? "group" : "other", (unsigned)(FLEX_GROUP_BASE + m->group_addr), m->group_frame);
++		return;
++	}
+ 	printf("FLEX|%02u.%03u|%09u|%s%s%s|%s\n", m->cycle, m->frame, (unsigned)m->capcode, types[m->type & 7u],
+ 	       m->group ? ",GRP" : "", m->damaged ? ",ERR" : "", m->text);
+ }
+@@ -80,11 +85,12 @@ static void test_words(void)
+ }
+ 
+ static const page_t pages[] = {
+-	{ 1420059u, FLEX_T_ALPHA, "A1 Brand woning Kerkstraat Genemuiden 123456", false, false },
+-	{ 2029568u, FLEX_T_ALPHA, "P 2 Test groep", false, false },
+-	{ 1234u, FLEX_T_TONE, "", false, false },
+-	{ 999999u, FLEX_T_ALPHA, "AB", false, false },
+-	{ 77u, FLEX_T_ALPHA, "deel twee", true, true },
++	{ 1420059u, FLEX_T_ALPHA, "A1 Brand woning Kerkstraat Genemuiden 123456", false, false, 0, 0 },
++	{ 2029568u, FLEX_T_ALPHA, "P 2 Test groep", false, false, 0, 0 },
++	{ 1234u, FLEX_T_TONE, "", false, false, 0, 0 },
++	{ 999999u, FLEX_T_ALPHA, "AB", false, false, 0, 0 },
++	{ 77u, FLEX_T_ALPHA, "deel twee", true, true, 0, 0 },
++	{ 126999u, FLEX_T_INSTRUCTION, "", false, false, 2, 32 },
+ };
+ #define NPAGES (sizeof pages / sizeof pages[0])
+ 
+@@ -126,6 +132,10 @@ static bool frame_ok(unsigned base)
+ 		    m->fragment != pages[i].fragment || m->continued != pages[i].continued || m->damaged) {
+ 			return false;
+ 		}
++		if (m->type == FLEX_T_INSTRUCTION &&
++		    (!m->assign || m->group_addr != pages[i].grp || m->group_frame != pages[i].grp_frame)) {
++			return false;
++		}
+ 	}
+ 	return true;
+ }
+diff --git a/tests/host/flex_enc.h b/tests/host/flex_enc.h
+index 070592f8..6b175cb6 100644
+--- a/tests/host/flex_enc.h
++++ b/tests/host/flex_enc.h
+@@ -28,6 +28,8 @@ typedef struct {
+ 	const char *text;
+ 	bool fragment;		// a later fragment: no signature
+ 	bool continued;
++	uint8_t grp;		// FLEX_T_INSTRUCTION: the temporary address assigned ...
++	uint8_t grp_frame;	// ... for the group message in this frame
+ } page_t;
+ 
+ static size_t put_bits(uint8_t *bits, size_t at, uint64_t v, unsigned n)
+@@ -89,6 +91,12 @@ static size_t frame_bits(uint8_t *bits, uint8_t cycle, uint8_t frame, const page
+ 			}
+ 		}
+ 		len = m - at0;
++		if (p->type == FLEX_T_INSTRUCTION) {
++			// Instruction 0 (bits 7-9), the frame (10-16), the temporary address (17-20)
++			words[w++] = with_checksum(((uint32_t)p->grp << 17) | ((uint32_t)p->grp_frame << 10) |
++						   ((uint32_t)p->type << 4));
++			continue;
++		}
+ 		words[w++] = with_checksum((len << 14) | ((start + at0) << 7) | ((uint32_t)p->type << 4));
+ 	}
+ 	for (unsigned i = 0; i < m; i++) {
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index b0c0ad79..367ec3dd 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1632,15 +1632,23 @@ static void test_tx(void)
+ // samples to the decoder, refuses PTT; any other channel stops the tap first
+ static void test_flex(void)
+ {
++	// Frame 7: two pages to two capcodes with the same text, one more, and two capcodes put in temporary address 2
++	// for frame 8. Frame 8: the group message (as P2000 sent one, 2026-12-08)
+ 	static const page_t pages[] = {
+-		{ 1420059u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false },
+-		{ 1420060u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false },
+-		{ 123456u, FLEX_T_ALPHA, "Test", false, false },
++		{ 1420059u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false, 0, 0 },
++		{ 1420060u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false, 0, 0 },
++		{ 123456u, FLEX_T_ALPHA, "Test", false, false, 0, 0 },
++		{ 126999u, FLEX_T_INSTRUCTION, "", false, false, 2, 8 },
++		{ 220189u, FLEX_T_INSTRUCTION, "", false, false, 2, 8 },
++	};
++	static const page_t group[] = {
++		{ FLEX_GROUP_BASE + 2u, FLEX_T_ALPHA, "A2 Rit 123456 Genemuiden", false, false, 0, 0 },
+ 	};
+ 	static uint8_t bits[3u * 3200u];
+ 	size_t nb = 100;
+ 	memset(bits, 0, nb);
+-	nb += frame_bits(bits + nb, 2, 7, pages, 3, 0x870Cu);
++	nb += frame_bits(bits + nb, 2, 7, pages, 5, 0x870Cu);
++	nb += frame_bits(bits + nb, 2, 8, group, 1, 0x870Cu);
+ 	memset(bits + nb, 0, 64);
+ 	nb += 64;
+ 	mod_t mo = { 8000.0, 1600.0, 6000.0, 500.0, 0.05, false };
+@@ -1660,14 +1668,17 @@ static void test_flex(void)
+ 	flex_status_t st;
+ 	flex_svc_status(&st);
+ 	CHECK(st.running);
+-	poll_for(2500);		// the frame is 1.875 s
+-	CHECK(flex_svc_count() == 2);
++	poll_for(4500);		// a frame is 1.875 s
++	CHECK(flex_svc_count() == 3);
+ 	flex_entry_t e;
+-	CHECK(flex_svc_get(1, &e) && e.ncap == 2 && e.capcode[0] == 1420059u && e.capcode[1] == 1420060u &&
++	CHECK(flex_svc_get(2, &e) && e.ncap == 2 && e.capcode[0] == 1420059u && e.capcode[1] == 1420060u &&
+ 	      strcmp(e.text, "A1 Brand Genemuiden") == 0 && e.cycle == 2 && e.frame == 7);
+-	CHECK(flex_svc_get(0, &e) && e.ncap == 1 && e.capcode[0] == 123456u && strcmp(e.text, "Test") == 0);
++	CHECK(flex_svc_get(1, &e) && e.ncap == 1 && e.capcode[0] == 123456u && strcmp(e.text, "Test") == 0);
++	// The group: its address, then the members frame 7 assigned
++	CHECK(flex_svc_get(0, &e) && e.ncap == 3 && e.capcode[0] == FLEX_GROUP_BASE + 2u && e.capcode[1] == 126999u &&
++	      e.capcode[2] == 220189u && (e.flags & FLEX_F_GROUP) && strcmp(e.text, "A2 Rit 123456 Genemuiden") == 0);
+ 	flex_svc_status(&st);
+-	CHECK(st.dec.frames == 1 && st.last_frame_ms != 0);
++	CHECK(st.dec.frames == 2 && st.last_frame_ms != 0);
+ 
+ 	// Receive only, whatever the channel says
+ 	int tx = hw.tx_calls;

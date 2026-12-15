@@ -1,0 +1,42 @@
+From 2337073004a772be3b5e2a98b26055c9972da209 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:34:32 +0100
+Subject: [PATCH 2/7] flexTest --raw reads WAV files at their own rate
+
+---
+ tests/host/flexTest.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/tests/host/flexTest.c b/tests/host/flexTest.c
+index 4ea1e85a..3641f072 100644
+--- a/tests/host/flexTest.c
++++ b/tests/host/flexTest.c
+@@ -7,7 +7,7 @@
+  *
+  *   ./flexTest                      the tests
+  *   ./flexTest --raw FILE [RATE]    decode a recording: 16-bit signed little endian mono discriminator audio at RATE
+- *                                   (default 8000), one line per message
++ *                                   (default 8000), or a 16-bit mono WAV file at its own rate; one line per message
+  *   ./flexTest --write FILE [RATE]  write the test frames as such a recording (for an independent decoder)
+  */
+ 
+@@ -214,6 +214,19 @@ static int read_file(const char *path, uint32_t rate)
+ 		perror(path);
+ 		return 1;
+ 	}
++	// A WAV file (16-bit mono PCM): its own rate, the data after the header
++	uint8_t h[44];
++	if (fread(h, 1, sizeof h, f) == sizeof h && memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WAVE", 4) == 0) {
++		rate = (uint32_t)h[24] | (uint32_t)h[25] << 8 | (uint32_t)h[26] << 16 | (uint32_t)h[27] << 24;
++		if (h[22] != 1 || h[34] != 16) {
++			fprintf(stderr, "%s: only 16-bit mono WAV\n", path);
++			fclose(f);
++			return 1;
++		}
++		fprintf(stderr, "# WAV, %u Hz\n", (unsigned)rate);
++	} else {
++		rewind(f);
++	}
+ 	static flex_dec_t d;
+ 	flex_dec_init(&d, rate, print_msg, NULL);
+ 	int16_t buf[1024];

@@ -1,0 +1,2816 @@
+From fefe9692162d0c4d14f2e24d68d460a8f0b92d95 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:34:12 +0100
+Subject: [PATCH 1/7] FLEX paging receive (P2000, 169.650 MHz) on the pager
+ channel
+
+A DMR channel on CONFIG_FLEX_FREQ_HZ stops the DMR stack and feeds the
+board's baseband tap (the discriminator, filters off) to a FLEX decoder:
+1600 bit/s 2-level, BCH(31,21) correction, alphanumeric, numeric and
+tone pages. The last 12 messages show under Tools > Pager; a new one
+raises a banner. PTT is refused on the pager channel.
+
+Host tested (flexTest, radioCoreTestFlex). Not yet checked on a radio
+or on a real P2000 recording (docs/spec/flex.md 9).
+---
+ Makefile                   |   4 +
+ boards/dm1701/config.mk    |   3 +
+ config/features.mk         |   5 +
+ core/config.h              |  10 +
+ core/flex/flex.h           | 109 +++++++++
+ core/flex/flex_dec.c       | 477 +++++++++++++++++++++++++++++++++++++
+ core/flex/flex_svc.c       | 157 ++++++++++++
+ core/flex/flex_svc.h       |  63 +++++
+ core/radio/radio_sm.c      |  94 ++++++++
+ core/radio/radio_sm.h      |   5 +
+ core/radio/radio_task.c    |  12 +-
+ core/ui/lang/es.po         |  62 ++++-
+ core/ui/lang/fr.po         |  62 ++++-
+ core/ui/lang/it.po         |  62 ++++-
+ core/ui/lang/zh.po         |  62 ++++-
+ core/ui/ui_app.c           |  14 ++
+ core/ui/ui_flex.c          | 172 +++++++++++++
+ core/ui/ui_menus.c         |  27 ++-
+ core/ui/ui_nav.h           |   6 +
+ core/ui/ui_screens.c       |   4 +-
+ core/ui/ui_screens.h       |   2 +
+ core/ui/ui_svc.h           |   4 +
+ core/ui/ui_svc_data.c      |   4 +
+ docs/spec/README.md        |   1 +
+ docs/spec/flex.md          | 177 ++++++++++++++
+ tests/host/Makefile        |  15 ++
+ tests/host/flexTest.c      | 245 +++++++++++++++++++
+ tests/host/flex_enc.h      | 165 +++++++++++++
+ tests/host/radioCoreTest.c | 131 ++++++++++
+ 29 files changed, 2143 insertions(+), 11 deletions(-)
+ create mode 100644 core/flex/flex.h
+ create mode 100644 core/flex/flex_dec.c
+ create mode 100644 core/flex/flex_svc.c
+ create mode 100644 core/flex/flex_svc.h
+ create mode 100644 core/ui/ui_flex.c
+ create mode 100644 docs/spec/flex.md
+ create mode 100644 tests/host/flexTest.c
+ create mode 100644 tests/host/flex_enc.h
+
+diff --git a/Makefile b/Makefile
+index d96473eb..2992e997 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 André
+ ## Firmware build, one tree for every radio:
+ ##
+ ##   make BOARD=<radio>         -> build/<radio>/rfoundry_<radio>.{elf,bin,map}, plus rfoundry_<radio>_codec.bin when the
+@@ -166,6 +167,9 @@ endif
+ ifeq ($(CONFIG_NXDN),y)
+ CORE_DIRS += core/nxdn
+ endif
++ifeq ($(CONFIG_FLEX),y)
++CORE_DIRS += core/flex
++endif
+ ifeq ($(CONFIG_MBE),y)
+ CORE_DIRS += core/mbe
+ endif
+diff --git a/boards/dm1701/config.mk b/boards/dm1701/config.mk
+index 36418dd6..69cea5c6 100644
+--- a/boards/dm1701/config.mk
++++ b/boards/dm1701/config.mk
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 André
+ # DM-1701 feature defaults (config/features.mk lists them all). 720 KB for code and read-only data: flash sectors 3-9,
+ # 0x0800C000 to 0x080BFFFF; the codec runs in place in sectors 10 and 11, which the app never links into
+ # (boards/dm1701/memory.ld, docs/spec/codec-dm1701.md). docs/feature-matrix.md has the image's size
+@@ -7,6 +8,8 @@
+ # APRS receive takes the HR_C6000's FM receive audio from the I2S stream (docs/spec/aprs.md 5.3). The iGate (RF to
+ # APRS-IS through tools/aprs_gate.py, 1.9 KB) is off by default
+ CONFIG_APRS_IGATE ?= n
++# FLEX paging receive (docs/spec/flex.md) through the HR_C6000's FM copy, the baseband tap (hardware-dm1701.md)
++CONFIG_FLEX ?= y
+ MAXIMAL_VARS := LTO=1
+ # Left out of tools/ci.sh's maximal configuration: PPP stands in for the USB network adapter on UART-only radios
+ # (docs/spec/ppp.md), and this one has the adapter; the APRS iGate is off by default (above); French and Italian, off
+diff --git a/config/features.mk b/config/features.mk
+index 1b441349..339e92c7 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 André
+ ## Feature switches (y / n). Precedence: the make command line, then boards/<board>/config.mk, then the defaults here.
+ ##
+ ##   make BOARD=<radio> CONFIG_DMR=n         an FM-only build
+@@ -342,6 +343,10 @@ CONFIG_P25_PHASE2 ?= $(CONFIG_P25_TRUNK)
+ # core/ui/ui_gps.c, docs/spec/position.md 3). Needs GPS; off, Tools > Position is a page of text
+ CONFIG_GPS_SKY ?= $(CONFIG_GPS)
+ 
++# FLEX paging receive (docs/spec/flex.md): a DMR channel on the pager frequency (core/config.h CONFIG_FLEX_FREQ_HZ,
++# P2000's 169.650 MHz) decodes the pages through the board's baseband tap (hal_baseband.h). Off unless the board says
++CONFIG_FLEX ?= n
++
+ # Satellite TLE storage and tracking (docs/spec/satellite.md); needs DEBUGLINK. Full and amateur builds use 12 KB of
+ # update staging
+ CONFIG_SATELLITE_TLE ?= $(if $(filter y,$(CONFIG_DEBUGLINK)),y,n)
+diff --git a/core/config.h b/core/config.h
+index 8b4a548a..67b2cafe 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // Feature switches (config/features.mk sets them for firmware builds; everything defaults on here, e.g. for host
+ // tests). Always defined to 0 or 1: test with #if CONFIG_X, never #ifdef. See docs/build-config.md.
+ #ifndef RFOUNDRY_CONFIG_H
+@@ -360,6 +361,12 @@
+ #define CONFIG_P25			0
+ #endif
+ // NXDN conventional voice (core/nxdn, docs/spec/nxdn.md). AIR is on with any air-framed mode
++#ifndef CONFIG_FLEX
++#define CONFIG_FLEX			0	// FLEX paging receive (docs/spec/flex.md)
++#endif
++#ifndef CONFIG_FLEX_FREQ_HZ
++#define CONFIG_FLEX_FREQ_HZ		169650000u	// the pager frequency: P2000 in the Netherlands
++#endif
+ #ifndef CONFIG_NXDN
+ #define CONFIG_NXDN			0
+ #endif
+@@ -605,6 +612,9 @@
+ #if CONFIG_P25_PHASE2 && !(CONFIG_P25_TRUNK && CONFIG_DMR)
+ #error "CONFIG_P25_PHASE2 needs CONFIG_P25_TRUNK and CONFIG_DMR (its voice is the DMR vocoder's)"
+ #endif
++#if CONFIG_FLEX && !CONFIG_DMR
++#error "CONFIG_FLEX needs CONFIG_DMR (the baseband tap runs with the board in its digital mode)"
++#endif
+ #if CONFIG_NXDN && !CONFIG_DMR
+ #error "CONFIG_NXDN needs CONFIG_DMR (its voice is the DMR vocoder's)"
+ #endif
+diff --git a/core/flex/flex.h b/core/flex/flex.h
+new file mode 100644
+index 00000000..56750693
+--- /dev/null
++++ b/core/flex/flex.h
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++// FLEX paging receive (docs/spec/flex.md): one-way pager messages, 1600 bit/s 2-level FSK, as the Dutch P2000 network
++// sends them on 169.650 MHz. The decoder takes discriminator samples (a board's hal_baseband_t receive tap, or a
++// recording on the host), finds sync 1, reads the frame information word and the 11 interleaved blocks of the frame,
++// corrects each code word (BCH(31,21) plus even parity) and hands out one message per address.
++//
++// Only phase A at 1600 bit/s 2-level is decoded. Frames at other speeds are counted and skipped.
++// Integer only, no RTOS, no board: the host tests run it as it is.
++#ifndef RFOUNDRY_FLEX_H
++#define RFOUNDRY_FLEX_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define FLEX_BAUD		1600u
++#define FLEX_WORDS		88u		// code words in one phase of a frame at 1600 bit/s (11 blocks of 8)
++#define FLEX_TEXT_MAX		260u		// characters in one message: 87 words of 3 at most, less its header
++#define FLEX_FILTER_MAX		32u		// symbol filter length limit: one symbol at 51.2 kHz
++
++// Message types: the vector word's type field (docs/spec/flex.md 5.4)
++typedef enum {
++	FLEX_T_SECURE		= 0,
++	FLEX_T_INSTRUCTION	= 1,	// short instruction (temporary address assignment): no text
++	FLEX_T_TONE		= 2,	// short message / tone only
++	FLEX_T_NUMERIC		= 3,
++	FLEX_T_SPECIAL_NUMERIC	= 4,
++	FLEX_T_ALPHA		= 5,
++	FLEX_T_BINARY		= 6,
++	FLEX_T_NUMBERED_NUMERIC	= 7,
++} flex_type_t;
++
++typedef struct {
++	uint32_t capcode;	// the address as a capcode (a short address less 32768)
++	uint8_t type;		// flex_type_t
++	uint8_t cycle;		// 0-14
++	uint8_t frame;		// 0-127
++	bool group;		// a temporary (group) address: capcodes 2029568 to 2029583
++	bool continued;		// the message goes on in a later frame (its C bit)
++	bool fragment;		// a later fragment of a message (no signature character)
++	bool damaged;		// a word of the message could not be corrected; its characters are '?'
++	uint16_t len;		// characters in text
++	char text[FLEX_TEXT_MAX + 1];
++} flex_msg_t;
++
++typedef void (*flex_msg_cb_t)(const flex_msg_t *m, void *ctx);
++
++typedef struct {
++	uint32_t syncs;		// sync 1 found (any speed)
++	uint32_t other_speed;	// ... of a speed not decoded here
++	uint32_t frames;	// frames whose frame information word was read
++	uint32_t fiw_bad;	// frame information words that failed
++	uint32_t biw_bad;	// block information words that failed (the frame is dropped)
++	uint32_t words;		// code words read
++	uint32_t corrected;	// ... with one or two bits corrected
++	uint32_t bad;		// ... not correctable
++	uint32_t messages;	// messages handed out
++	uint8_t last_cycle;
++	uint8_t last_frame;
++	bool inverted;		// the last frame's data came with inverted polarity
++} flex_stats_t;
++
++typedef struct {
++	// --- demodulator ---
++	uint32_t inc;			// symbol clock: 2^32 per symbol, added each sample
++	uint32_t phase;			// a symbol is sampled when this wraps
++	int32_t box[FLEX_FILTER_MAX];	// one symbol long moving sum (the matched filter of NRZ)
++	int32_t box_sum;
++	uint8_t box_len, box_at;
++	int32_t hi, lo;			// envelope of the filtered signal: the slicer level is their middle
++	int32_t prev;			// the last filtered sample, less the slicer level
++	bool prev_bit;
++	bool locked;			// a frame is being read: the clock follows slowly
++	// --- framer ---
++	uint64_t sr;			// the last 64 bits
++	uint8_t state;
++	uint16_t count;			// bits left in this state, or bits of the block read
++	uint8_t block;
++	bool invert;			// data bits are flipped (sync 1 seen in the sense that means so)
++	uint32_t fiw_raw;
++	uint32_t words[FLEX_WORDS];	// as received; once decoded, the information bits
++	uint32_t done[(FLEX_WORDS + 31u) / 32u];	// which words are decoded
++	// --- output ---
++	flex_msg_cb_t cb;
++	void *ctx;
++	flex_msg_t msg;
++	flex_stats_t stats;
++} flex_dec_t;
++
++// rate_hz: 8000 or more, at most FLEX_FILTER_MAX samples per symbol
++void flex_dec_init(flex_dec_t *d, uint32_t rate_hz, flex_msg_cb_t cb, void *ctx);
++// The receiver retuned or the samples had a gap: the frame being read is dropped
++void flex_dec_reset(flex_dec_t *d);
++// Discriminator samples (positive above the carrier, any scale, DC offset allowed)
++void flex_dec_samples(flex_dec_t *d, const int16_t *s, uint32_t n);
++// One bit, already sliced (tests, and a board that slices in hardware)
++void flex_dec_bit(flex_dec_t *d, bool bit);
++
++// --- code words (exposed for the tests) ---
++
++// The 32-bit word as sent (first bit sent in bit 31). Returns the 21 information bits, -1 when not correctable;
++// *fixed counts the bits corrected
++int32_t flex_word_decode(uint32_t raw, uint8_t *fixed);
++// The 32-bit word to send for 21 information bits
++uint32_t flex_word_encode(uint32_t info);
++// The 4-bit checksum of a frame, block or vector word holds: the nibbles of the 21 bits sum to 0xF
++bool flex_checksum_ok(uint32_t info);
++
++#endif
+diff --git a/core/flex/flex_dec.c b/core/flex/flex_dec.c
+new file mode 100644
+index 00000000..c39a5f30
+--- /dev/null
++++ b/core/flex/flex_dec.c
+@@ -0,0 +1,477 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++// FLEX receive: demodulator, framer, code words and the frame's fields (flex.h, docs/spec/flex.md)
++#include <stddef.h>
++#include <string.h>
++#include "flex/flex.h"
++
++// --- Code words (docs/spec/flex.md 3) ---
++
++// BCH(31,21) generator x^10+x^9+x^8+x^6+x^5+x^3+1, the one POCSAG uses. FLEX sends the information bits first,
++// lowest bit first; the 10 check bits follow, then the even parity bit
++#define BCH_GEN		0x769u
++
++static uint32_t rev21(uint32_t v)
++{
++	uint32_t r = 0;
++	for (unsigned i = 0; i < 21u; i++) {
++		r = (r << 1) | (v & 1u);
++		v >>= 1;
++	}
++	return r;
++}
++
++// The remainder of a 31-bit word divided by the generator
++static uint32_t bch_rem(uint32_t c)
++{
++	for (int i = 30; i >= 10; i--) {
++		if ((c >> i) & 1u) {
++			c ^= BCH_GEN << (i - 10);
++		}
++	}
++	return c & 0x3FFu;
++}
++
++static unsigned ones(uint32_t v)
++{
++	unsigned n = 0;
++	while (v != 0) {
++		v &= v - 1u;
++		n++;
++	}
++	return n;
++}
++
++static unsigned ones64(uint64_t v)
++{
++	return ones((uint32_t)v) + ones((uint32_t)(v >> 32));
++}
++
++uint32_t flex_word_encode(uint32_t info)
++{
++	uint32_t v = rev21(info & 0x1FFFFFu);
++	uint32_t c = (v << 10) | bch_rem(v << 10);
++	return (c << 1) | (ones(c) & 1u);
++}
++
++int32_t flex_word_decode(uint32_t raw, uint8_t *fixed)
++{
++	uint32_t c = raw >> 1;
++	uint32_t s = bch_rem(c);
++	uint8_t n = 0;
++	if (s != 0) {
++		// One error: the syndrome of one bit. Two: of two bits. A table of 31 syndromes would save the divisions;
++		// a frame has 88 words, so the time doesn't matter
++		uint32_t syn[31];
++		for (unsigned i = 0; i < 31u; i++) {
++			syn[i] = bch_rem(1u << i);
++		}
++		for (unsigned i = 0; i < 31u && n == 0; i++) {
++			if (syn[i] == s) {
++				c ^= 1u << i;
++				n = 1;
++			}
++		}
++		for (unsigned i = 0; i < 31u && n == 0; i++) {
++			for (unsigned j = i + 1u; j < 31u; j++) {
++				if ((syn[i] ^ syn[j]) == s) {
++					c ^= (1u << i) | (1u << j);
++					n = 2;
++					break;
++				}
++			}
++		}
++		if (n == 0) {
++			return -1;
++		}
++	}
++	// The parity bit: with two bits corrected a wrong parity means three or more errors
++	if (((ones(c) + (raw & 1u)) & 1u) != 0) {
++		if (n == 2) {
++			return -1;
++		}
++		n++;
++	}
++	if (fixed != NULL) {
++		*fixed = n;
++	}
++	return (int32_t)rev21(c >> 10);
++}
++
++bool flex_checksum_ok(uint32_t info)
++{
++	uint32_t sum = 0;
++	for (unsigned i = 0; i < 21u; i += 4u) {
++		sum += (info >> i) & 0xFu;
++	}
++	return (sum & 0xFu) == 0xFu;
++}
++
++// --- Framer (docs/spec/flex.md 2) ---
++
++enum { ST_SEARCH, ST_A2, ST_FIW, ST_SYNC2, ST_DATA };
++
++// Sync 1 after the bit sync: the A word (its 16-bit speed code, then 0xA6C6), the B word 0xAAAA and the first half of
++// the inverted A word. The last 64 bits are matched against it allowing a few errors
++#define SYNC_FIXED	(0xA6C6AAAAull << 16)
++#define SYNC_ERRORS	3u
++#define SPEED_1600_2	0x870Cu
++static const uint16_t other_speeds[] = { 0xB068u, 0x7B18u, 0xDEA0u, 0x4C7Cu };
++
++#define A2_BITS		16u	// the rest of the inverted A word
++#define SYNC2_BITS	40u	// sync 2 at 1600 bit/s: 25 ms
++#define BLOCK_BITS	256u
++
++static uint64_t sync_pattern(uint16_t speed)
++{
++	return ((uint64_t)speed << 48) | SYNC_FIXED | (uint16_t)~speed;
++}
++
++// 0: no sync; 1: sync as sliced; -1: sync with every bit inverted
++static int sync_match(uint64_t sr, uint16_t speed)
++{
++	uint64_t p = sync_pattern(speed);
++	if (ones64(sr ^ p) <= SYNC_ERRORS) {
++		return 1;
++	}
++	if (ones64(sr ^ ~p) <= SYNC_ERRORS) {
++		return -1;
++	}
++	return 0;
++}
++
++static void search(flex_dec_t *d)
++{
++	d->state = ST_SEARCH;
++	d->locked = false;
++}
++
++void flex_dec_reset(flex_dec_t *d)
++{
++	search(d);
++	d->sr = 0;
++}
++
++static void parse(flex_dec_t *d);
++
++// The frame information word: cycle 0-14 and frame 0-127 with a good checksum. Tried in the polarity the sync
++// suggests first, then in the other (a sense that holds for data stays learned)
++static bool take_fiw(flex_dec_t *d)
++{
++	for (unsigned k = 0; k < 2u; k++) {
++		bool inv = k == 0 ? d->invert : !d->invert;
++		int32_t fiw = flex_word_decode(d->fiw_raw ^ (inv ? 0xFFFFFFFFu : 0u), NULL);
++		if (fiw < 0 || !flex_checksum_ok((uint32_t)fiw) || ((fiw >> 4) & 0xF) > 14) {
++			continue;
++		}
++		d->invert = inv;
++		d->stats.last_cycle = (uint8_t)((fiw >> 4) & 0xF);
++		d->stats.last_frame = (uint8_t)((fiw >> 8) & 0x7F);
++		d->stats.inverted = inv;
++		return true;
++	}
++	return false;
++}
++
++void flex_dec_bit(flex_dec_t *d, bool bit)
++{
++	d->sr = (d->sr << 1) | (bit ? 1u : 0u);
++	switch (d->state) {
++	case ST_SEARCH: {
++		int m = sync_match(d->sr, SPEED_1600_2);
++		if (m != 0) {
++			d->stats.syncs++;
++			// Sync 1 as sliced means the data comes inverted (docs/spec/flex.md 2.2)
++			d->invert = m > 0;
++			d->state = ST_A2;
++			d->count = A2_BITS;
++			d->locked = true;
++			return;
++		}
++		for (unsigned i = 0; i < sizeof other_speeds / sizeof other_speeds[0]; i++) {
++			if (sync_match(d->sr, other_speeds[i]) != 0) {
++				d->stats.syncs++;
++				d->stats.other_speed++;
++				d->sr = 0;
++				return;
++			}
++		}
++		return;
++	}
++	case ST_A2:
++		if (--d->count == 0) {
++			d->state = ST_FIW;
++			d->count = 32;
++			d->fiw_raw = 0;
++		}
++		return;
++	case ST_FIW:
++		d->fiw_raw = (d->fiw_raw << 1) | (bit ? 1u : 0u);
++		if (--d->count == 0) {
++			if (!take_fiw(d)) {
++				d->stats.fiw_bad++;
++				flex_dec_reset(d);
++				return;
++			}
++			d->stats.frames++;
++			d->state = ST_SYNC2;
++			d->count = SYNC2_BITS;
++		}
++		return;
++	case ST_SYNC2:
++		if (--d->count == 0) {
++			d->state = ST_DATA;
++			d->count = 0;
++			d->block = 0;
++			memset(d->words, 0, sizeof d->words);
++		}
++		return;
++	case ST_DATA: {
++		// Interleaved: the block's eight words are sent a bit of each in turn, their first bits first
++		uint32_t w = (uint32_t)d->block * 8u + (d->count & 7u);
++		d->words[w] = (d->words[w] << 1) | ((bit ? 1u : 0u) ^ (d->invert ? 1u : 0u));
++		if (++d->count == BLOCK_BITS) {
++			d->count = 0;
++			if (++d->block == FLEX_WORDS / 8u) {
++				parse(d);
++				flex_dec_reset(d);
++			}
++		}
++		return;
++	}
++	default:
++		flex_dec_reset(d);
++		return;
++	}
++}
++
++// --- The frame's fields (docs/spec/flex.md 5) ---
++
++// Each word decoded once, in place: words[i] then holds its information bits, or WORD_BAD
++#define WORD_BAD	0xFFFFFFFFu
++
++static int32_t word(flex_dec_t *d, unsigned i)
++{
++	uint32_t bit = 1u << (i & 31u);
++	if ((d->done[i >> 5] & bit) == 0) {
++		uint8_t fixed = 0;
++		int32_t info = flex_word_decode(d->words[i], &fixed);
++		d->done[i >> 5] |= bit;
++		d->words[i] = info < 0 ? WORD_BAD : (uint32_t)info;
++		d->stats.words++;
++		if (info < 0) {
++			d->stats.bad++;
++		} else if (fixed != 0) {
++			d->stats.corrected++;
++		}
++	}
++	return d->words[i] == WORD_BAD ? -1 : (int32_t)d->words[i];
++}
++
++static void put(flex_msg_t *m, char c)
++{
++	if (m->len < FLEX_TEXT_MAX) {
++		m->text[m->len++] = c;
++	}
++}
++
++// Alphanumeric: a header word (fragment and continuation), then three 7-bit characters a word, lowest bits first.
++// The first character of a first fragment is the signature, not text. ETX ends the text
++static void alpha(flex_dec_t *d, flex_msg_t *m, unsigned start, unsigned len)
++{
++	if (len == 0 || start >= FLEX_WORDS) {
++		return;
++	}
++	int32_t h = word(d, start);
++	bool skip = true;
++	if (h >= 0) {
++		m->continued = ((h >> 10) & 1) != 0;
++		m->fragment = ((h >> 11) & 3) != 3;
++		skip = !m->fragment;
++	} else {
++		m->damaged = true;
++	}
++	for (unsigned i = start + 1u; i < start + len && i < FLEX_WORDS; i++) {
++		int32_t w = word(d, i);
++		for (unsigned k = 0; k < 3u; k++) {
++			if (w < 0) {
++				m->damaged = true;
++				if (!skip) {
++					put(m, '?');
++				}
++				skip = false;
++				continue;
++			}
++			char c = (char)((w >> (7u * k)) & 0x7F);
++			if (skip) {
++				skip = false;
++				continue;
++			}
++			if (c == 0x03) {
++				return;
++			}
++			if (c == '\n' || c == '\r' || c == '\t') {
++				c = ' ';
++			}
++			if (c >= 0x20 && c < 0x7F) {
++				put(m, c);
++			}
++		}
++	}
++}
++
++// Numeric: 4-bit digits, lowest bits first, from the first message word on. Not checked against a real numeric page
++static void numeric(flex_dec_t *d, flex_msg_t *m, unsigned start, unsigned len)
++{
++	static const char digits[] = "0123456789 U -][";
++	uint32_t acc = 0;
++	unsigned have = 0;
++	for (unsigned i = start; i < start + len && i < FLEX_WORDS; i++) {
++		int32_t w = word(d, i);
++		if (w < 0) {
++			m->damaged = true;
++			w = 0;
++		}
++		acc |= (uint32_t)w << have;
++		have += 21u;
++		while (have >= 4u) {
++			put(m, digits[acc & 0xFu]);
++			acc >>= 4;
++			have -= 4u;
++		}
++	}
++	while (m->len > 0 && m->text[m->len - 1u] == ' ') {
++		m->len--;
++	}
++}
++
++// Short addresses (docs/spec/flex.md 5.3); a long address takes two address words and is not decoded
++#define ADDR_SHORT_LO	0x008001u
++#define ADDR_SHORT_HI	0x1F7FFEu
++#define ADDR_TEMP_LO	0x1F7800u	// temporary addresses (group messages)
++#define ADDR_TEMP_HI	0x1F780Fu
++#define CAPCODE_OFFSET	0x8000u
++
++static void parse(flex_dec_t *d)
++{
++	memset(d->done, 0, sizeof d->done);
++	int32_t biw = word(d, 0);
++	if (biw < 0 || !flex_checksum_ok((uint32_t)biw)) {
++		d->stats.biw_bad++;
++		return;
++	}
++	unsigned a0 = (((uint32_t)biw >> 8) & 3u) + 1u;	// the block information words before the addresses
++	unsigned v0 = ((uint32_t)biw >> 10) & 0x3Fu;	// the first vector word
++	if (v0 <= a0 || v0 >= FLEX_WORDS) {
++		d->stats.biw_bad++;
++		return;
++	}
++	for (unsigned i = a0; i < v0; i++) {
++		int32_t a = word(d, i);
++		unsigned vi = v0 + (i - a0);
++		if (a < 0 || vi >= FLEX_WORDS) {
++			continue;
++		}
++		uint32_t addr = (uint32_t)a;
++		if (addr < ADDR_SHORT_LO || addr > ADDR_SHORT_HI) {
++			continue;	// idle, a long address (its two words) or a reserved one
++		}
++		int32_t v = word(d, vi);
++		if (v < 0 || !flex_checksum_ok((uint32_t)v)) {
++			continue;
++		}
++		flex_msg_t *m = &d->msg;
++		memset(m, 0, offsetof(flex_msg_t, text));
++		m->capcode = addr - CAPCODE_OFFSET;
++		m->group = addr >= ADDR_TEMP_LO && addr <= ADDR_TEMP_HI;
++		m->type = (uint8_t)(((uint32_t)v >> 4) & 7u);
++		m->cycle = d->stats.last_cycle;
++		m->frame = d->stats.last_frame;
++		unsigned start = ((uint32_t)v >> 7) & 0x7Fu;
++		unsigned len = ((uint32_t)v >> 14) & 0x7Fu;
++		switch (m->type) {
++		case FLEX_T_ALPHA:
++			alpha(d, m, start, len);
++			break;
++		case FLEX_T_NUMERIC:
++		case FLEX_T_SPECIAL_NUMERIC:
++		case FLEX_T_NUMBERED_NUMERIC:
++			numeric(d, m, start, len);
++			break;
++		default:
++			break;	// tone, instruction, binary, secure: the address and type only
++		}
++		m->text[m->len] = 0;
++		d->stats.messages++;
++		if (d->cb != NULL) {
++			d->cb(m, d->ctx);
++		}
++	}
++}
++
++// --- Demodulator (docs/spec/flex.md 1) ---
++
++void flex_dec_init(flex_dec_t *d, uint32_t rate_hz, flex_msg_cb_t cb, void *ctx)
++{
++	memset(d, 0, sizeof(*d));
++	d->inc = (uint32_t)(((uint64_t)FLEX_BAUD << 32) / rate_hz);
++	uint32_t n = (rate_hz + FLEX_BAUD / 2u) / FLEX_BAUD;
++	d->box_len = (uint8_t)(n < 1u ? 1u : n > FLEX_FILTER_MAX ? FLEX_FILTER_MAX : n);
++	d->cb = cb;
++	d->ctx = ctx;
++	flex_dec_reset(d);
++}
++
++// The envelope decays toward the middle with a time constant of about 1024 samples at 8 kHz, longer in samples at a
++// higher rate; it holds through the longest run of equal bits the interleaving leaves
++static unsigned decay_shift(const flex_dec_t *d)
++{
++	return d->box_len <= 6u ? 10u : d->box_len <= 12u ? 11u : 12u;
++}
++
++void flex_dec_samples(flex_dec_t *d, const int16_t *s, uint32_t n)
++{
++	unsigned ds = decay_shift(d);
++	for (uint32_t i = 0; i < n; i++) {
++		int32_t x = s[i];
++		d->box_sum += x - d->box[d->box_at];
++		d->box[d->box_at] = x;
++		if (++d->box_at == d->box_len) {
++			d->box_at = 0;
++		}
++		int32_t y = d->box_sum;
++		if (y > d->hi) {
++			d->hi += (y - d->hi) >> 2;
++		} else {
++			d->hi -= (d->hi - d->lo) >> ds;
++		}
++		if (y < d->lo) {
++			d->lo += (y - d->lo) >> 2;
++		} else {
++			d->lo += (d->hi - d->lo) >> ds;
++		}
++		int32_t v = y - (d->hi >> 1) - (d->lo >> 1);
++		bool bit = v > 0;
++		uint32_t before = d->phase;
++		d->phase += d->inc;
++		bool due = d->phase < before;
++		if (bit != d->prev_bit) {
++			// The crossing lay a fraction of a sample back: where the line between the two samples crosses the level
++			uint32_t a = (uint32_t)(v < 0 ? -v : v), b = (uint32_t)(d->prev < 0 ? -d->prev : d->prev);
++			while ((a | b) >= 0x8000u) {
++				a >>= 1;
++				b >>= 1;
++			}
++			uint32_t f16 = a + b != 0 ? (a << 16) / (a + b) : 0x8000u;
++			uint32_t at = d->phase - (d->inc >> 8) * (f16 >> 8);
++			// An edge belongs halfway between two samples of the symbol clock
++			int32_t e = (int32_t)(at - 0x80000000u);
++			d->phase -= (uint32_t)(e >> (d->locked ? 5 : 3));
++		}
++		d->prev = v;
++		d->prev_bit = bit;
++		if (due) {
++			flex_dec_bit(d, bit);
++		}
++	}
++}
+diff --git a/core/flex/flex_svc.c b/core/flex/flex_svc.c
+new file mode 100644
+index 00000000..7d32b695
+--- /dev/null
++++ b/core/flex/flex_svc.c
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++// The pager service (flex_svc.h, docs/spec/flex.md 6)
++#include <string.h>
++#include "config.h"
++#include "flex/flex_svc.h"
++
++static void nolock(void) {}
++static void (*lock_fn)(void) = nolock;
++static void (*unlock_fn)(void) = nolock;
++
++void flex_set_lock(void (*lock)(void), void (*unlock)(void))
++{
++	lock_fn = lock != NULL ? lock : nolock;
++	unlock_fn = unlock != NULL ? unlock : nolock;
++}
++
++// The decoder: the radio task's only. CPU memory where the build has it (no DMA reads it)
++static flex_dec_t dec RFOUNDRY_CPU_RAM;
++static uint32_t feed_ms;	// the time of the samples being fed (the callback stamps messages with it)
++
++// The kept messages, a ring with the newest at head - 1 (under the lock)
++static flex_entry_t store[FLEX_STORE_N];
++static uint8_t head, count;
++static uint32_t next_seq = 1;
++static flex_status_t st;
++
++static void on_msg(const flex_msg_t *m, void *ctx)
++{
++	(void)ctx;
++	if (m->type == FLEX_T_INSTRUCTION) {
++		return;		// a temporary address assignment: no message of its own (docs/spec/flex.md 5.5)
++	}
++	lock_fn();
++	// The same text in the same frame to another capcode: one message, one more capcode
++	if (count > 0) {
++		flex_entry_t *e = &store[(uint8_t)(head + FLEX_STORE_N - 1u) % FLEX_STORE_N];
++		size_t n = m->len < FLEX_STORE_TEXT ? m->len : FLEX_STORE_TEXT;
++		if (e->cycle == m->cycle && e->frame == m->frame && e->type == m->type && e->len == n &&
++		    memcmp(e->text, m->text, n) == 0) {
++			if (e->ncap < FLEX_STORE_CAPS) {
++				e->capcode[e->ncap++] = m->capcode;
++			} else {
++				e->flags |= FLEX_F_MORE_CAPS;
++			}
++			unlock_fn();
++			return;
++		}
++	}
++	flex_entry_t *e = &store[head];
++	memset(e, 0, sizeof(*e));
++	e->seq = next_seq++;
++	e->ms = feed_ms;
++	e->capcode[0] = m->capcode;
++	e->ncap = 1;
++	e->type = m->type;
++	e->cycle = m->cycle;
++	e->frame = m->frame;
++	e->flags = (uint8_t)((m->group ? FLEX_F_GROUP : 0u) | (m->damaged ? FLEX_F_DAMAGED : 0u) |
++		(m->continued ? FLEX_F_CONTINUED : 0u) | (m->fragment ? FLEX_F_FRAGMENT : 0u) |
++		(m->len > FLEX_STORE_TEXT ? FLEX_F_CUT : 0u));
++	e->len = (uint8_t)(m->len < FLEX_STORE_TEXT ? m->len : FLEX_STORE_TEXT);
++	memcpy(e->text, m->text, e->len);
++	e->text[e->len] = 0;
++	head = (uint8_t)((head + 1u) % FLEX_STORE_N);
++	if (count < FLEX_STORE_N) {
++		count++;
++	}
++	st.seq = e->seq;
++	unlock_fn();
++}
++
++void flex_svc_start(uint32_t rate_hz)
++{
++	flex_stats_t keep = dec.stats;
++	flex_dec_init(&dec, rate_hz, on_msg, NULL);
++	dec.stats = keep;	// the counters run on over restarts (a retune, a gap)
++	lock_fn();
++	st.running = true;
++	st.starts++;
++	unlock_fn();
++}
++
++void flex_svc_stop(void)
++{
++	lock_fn();
++	st.running = false;
++	unlock_fn();
++}
++
++void flex_svc_failed(void)
++{
++	lock_fn();
++	st.start_fails++;
++	unlock_fn();
++}
++
++void flex_svc_feed(const int16_t *s, uint32_t n, uint32_t now_ms)
++{
++	uint32_t frames = dec.stats.frames;
++	feed_ms = now_ms;
++	flex_dec_samples(&dec, s, n);
++	lock_fn();
++	if (dec.stats.frames != frames) {
++		st.last_frame_ms = now_ms != 0 ? now_ms : 1u;
++	}
++	st.dec = dec.stats;
++	unlock_fn();
++}
++
++void flex_svc_status(flex_status_t *out)
++{
++	lock_fn();
++	*out = st;
++	unlock_fn();
++}
++
++uint8_t flex_svc_count(void)
++{
++	lock_fn();
++	uint8_t n = count;
++	unlock_fn();
++	return n;
++}
++
++bool flex_svc_get(uint8_t i, flex_entry_t *out)
++{
++	lock_fn();
++	bool ok = i < count;
++	if (ok) {
++		*out = store[(uint8_t)(head + FLEX_STORE_N - 1u - i) % FLEX_STORE_N];
++	}
++	unlock_fn();
++	return ok;
++}
++
++bool flex_svc_find(uint32_t seq, flex_entry_t *out)
++{
++	lock_fn();
++	bool ok = false;
++	for (uint8_t i = 0; i < count && !ok; i++) {
++		const flex_entry_t *e = &store[(uint8_t)(head + FLEX_STORE_N - 1u - i) % FLEX_STORE_N];
++		if (e->seq == seq) {
++			*out = *e;
++			ok = true;
++		}
++	}
++	unlock_fn();
++	return ok;
++}
++
++void flex_svc_clear(void)
++{
++	lock_fn();
++	head = count = 0;
++	unlock_fn();
++}
+diff --git a/core/flex/flex_svc.h b/core/flex/flex_svc.h
+new file mode 100644
+index 00000000..53a03a9c
+--- /dev/null
++++ b/core/flex/flex_svc.h
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++// The pager service (docs/spec/flex.md 6): the decoder fed from the radio task, and the last messages for the UI and
++// the debug link. One message is kept once with every capcode that got it in the same frame. Messages are in RAM only
++// (gone at power off). The radio task writes, any task reads, each copy under the lock flex_set_lock installs.
++#ifndef RFOUNDRY_FLEX_SVC_H
++#define RFOUNDRY_FLEX_SVC_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include "flex/flex.h"
++
++#define FLEX_STORE_N		12u	// messages kept, the newest first
++#define FLEX_STORE_TEXT		160u	// characters of a message kept (P2000's are rarely half that)
++#define FLEX_STORE_CAPS		6u	// capcodes kept per message
++
++enum {
++	FLEX_F_GROUP		= 1u << 0,	// sent to a temporary (group) address
++	FLEX_F_DAMAGED		= 1u << 1,	// a word was not correctable: '?' in the text
++	FLEX_F_CONTINUED	= 1u << 2,	// more of it follows in a later frame
++	FLEX_F_FRAGMENT		= 1u << 3,	// a later part of a message
++	FLEX_F_MORE_CAPS	= 1u << 4,	// more capcodes got it than are kept
++	FLEX_F_CUT		= 1u << 5,	// the text was longer than FLEX_STORE_TEXT
++};
++
++typedef struct {
++	uint32_t seq;			// 1, 2, ... in order of arrival (0: none)
++	uint32_t ms;			// when it was received (hal_millis)
++	uint32_t capcode[FLEX_STORE_CAPS];
++	uint8_t ncap;
++	uint8_t type;			// flex_type_t
++	uint8_t cycle, frame;
++	uint8_t flags;			// FLEX_F_*
++	uint8_t len;
++	char text[FLEX_STORE_TEXT + 1];
++} flex_entry_t;
++
++typedef struct {
++	bool running;			// the decoder is fed now
++	uint32_t seq;			// the newest message's seq (0: none yet)
++	uint32_t last_frame_ms;		// when the last frame was read (0: none since start)
++	uint32_t starts, start_fails;	// tap starts, and starts the board refused
++	flex_stats_t dec;		// the decoder's counters since power on
++} flex_status_t;
++
++void flex_set_lock(void (*lock)(void), void (*unlock)(void));
++
++// The radio task: the decoder starts on a fresh tap at rate_hz, takes its samples, stops
++void flex_svc_start(uint32_t rate_hz);
++void flex_svc_stop(void);
++void flex_svc_failed(void);	// the board refused the tap
++void flex_svc_feed(const int16_t *s, uint32_t n, uint32_t now_ms);
++
++// Any task
++void flex_svc_status(flex_status_t *out);
++uint8_t flex_svc_count(void);
++// The message i places back from the newest (0: the newest); false when there is none
++bool flex_svc_get(uint8_t i, flex_entry_t *out);
++// The message with this seq; false when it is no longer kept
++bool flex_svc_find(uint32_t seq, flex_entry_t *out);
++void flex_svc_clear(void);
++
++#endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 39812301..53e26ee9 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The radio core's state machine: channel / zone / VFO selection, software squelch, PTT checks and the TX timer,
+ // and the everyday features around them (docs/spec/radio-features.md): scan, busy channel lockout, roger beep and
+ // 1750 Hz burst, VOX, beeps, the battery monitor and receiver battery saving.
+@@ -8,6 +9,9 @@
+ #include "board.h"
+ #include "radio/voice_gain.h"
+ #include "radio/radio_sm.h"
++#if CONFIG_FLEX
++#include "flex/flex_svc.h"
++#endif
+ #include "radio/tones.h"
+ #include "settings/settings.h"
+ #include "config.h"
+@@ -950,6 +954,66 @@ static void end_reception(radio_sm_t *sm, uint32_t now_ms)
+ // Receive on what view.ch says now
+ static void dmr_begin(radio_sm_t *sm);
+ static void dmr_end(radio_sm_t *sm);
++
++#if CONFIG_FLEX
++// --- FLEX paging receive (docs/spec/flex.md 6) ---
++// A DMR channel on the pager frequency is the pager channel: the DMR stack lets go of the modem and the board's
++// baseband tap (the discriminator, filters off) feeds the decoder. PTT is refused there. Any retune ends it first
++
++#define FLEX_RETRY_MS	1000u	// a start the board refused is tried again after this
++#define FLEX_READ	128u	// samples a read
++
++static bool flex_channel(const radio_sm_t *sm)
++{
++	return sm->view.ch.mode == RADIO_MODE_DMR && sm->view.ch.rx_hz == CONFIG_FLEX_FREQ_HZ && sm->view.scan == 0 &&
++	       board.baseband != NULL && board.baseband->rx_start != NULL && board.baseband->rx_read != NULL;
++}
++
++static void flex_leave(radio_sm_t *sm)
++{
++	if (sm->flex_on) {
++		board.baseband->rx_stop();
++		sm->flex_on = false;
++		flex_svc_stop();
++	}
++}
++
++static void flex_enter(radio_sm_t *sm, uint32_t now_ms)
++{
++	if (sm->flex_on || sm->hotspot || sm->ptt || sm->view.state == RS_TX || sm->board_mode != RADIO_MODE_DMR ||
++	    (int32_t)(now_ms - sm->flex_retry_ms) < 0) {
++		return;
++	}
++#if CONFIG_AIR_RAW
++	if (sm->air_bench) {
++		return;
++	}
++#endif
++	dmr_end(sm);		// the call stack lets go of the modem (as for the air interface bench)
++	sm->view.dmr.active = false;
++	if (!board.baseband->rx_start()) {
++		sm->flex_retry_ms = now_ms + FLEX_RETRY_MS;
++		flex_svc_failed();
++		return;
++	}
++	sm->flex_on = true;
++	sm->view.state = RS_IDLE;
++	flex_svc_start(board.baseband->rx_rate_hz);
++}
++
++// Everything the tap holds (it keeps about 60 ms): from the tick and the poll
++static void flex_read(uint32_t now_ms)
++{
++	static int16_t buf[FLEX_READ] RFOUNDRY_CPU_RAM;
++	for (unsigned k = 0; k < 16u; k++) {
++		uint16_t n = board.baseband->rx_read(buf, FLEX_READ);
++		if (n == 0) {
++			break;
++		}
++		flex_svc_feed(buf, n, now_ms);
++	}
++}
++#endif
+ #if CONFIG_AIR
+ // Not inlined: tune's frame is on the radio task's deepest path
+ static void air_stop(radio_sm_t *sm) __attribute__((noinline));
+@@ -1053,6 +1117,9 @@ static void tune(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ 	end_reception(sm, now_ms);
+ 	outputs(sm);		// the speaker closes before the receiver leaves the channel
++#if CONFIG_FLEX
++	flex_leave(sm);		// the tap lets go before the board changes mode or frequency
++#endif
+ #if CONFIG_APRS_RX
+ 	// Off the APRS frequency (or out of FM): APRS lets go of the FM receive audio before the board changes mode. A
+ 	// P25, NXDN or YSF engine can't start while it holds it (HR_C7000: air_take), and nothing retries the start until
+@@ -1121,6 +1188,12 @@ static void tune(radio_sm_t *sm, uint32_t now_ms)
+ 	if (air) {
+ 		air_begin(sm);
+ 	}
++#endif
++#if CONFIG_FLEX
++	if (flex_channel(sm)) {
++		sm->flex_retry_ms = now_ms;
++		flex_enter(sm, now_ms);
++	}
+ #endif
+ 	outputs(sm);
+ 	changed(sm);
+@@ -7311,6 +7384,12 @@ static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
+ 		return;
+ 	}
+ #endif
++#if CONFIG_FLEX
++	if (sm->flex_on || flex_channel(sm)) {
++		deny(sm, TXDENY_AIR_NO_TX);	// the pager channel receives only
++		return;
++	}
++#endif
+ #if CONFIG_DMR && CONFIG_SFR
+ 	if (sm->sfr_rpt) {
+ 		deny(sm, TXDENY_SFR_RPT);	// the repeater keys for the calls it repeats
+@@ -10419,6 +10498,16 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	own_rx = sm->aprs_phase == APRS_RF_OFF;
+ #endif
+ 	(void)own_rx;
++#if CONFIG_FLEX
++	if (!sm->flex_on && flex_channel(sm)) {
++		flex_enter(sm, now_ms);
++	}
++	if (sm->flex_on) {
++		flex_read(now_ms);
++		outputs(sm);
++		return;		// the decoder has the modem: no squelch or DMR here
++	}
++#endif
+ #if CONFIG_AIR_RAW
+ 	if (sm->air_bench) {
+ 		outputs(sm);
+@@ -10733,6 +10822,11 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ #if RADIO_SM_CW
+ 	cw_service(sm, now_ms);
+ #endif
++#if CONFIG_FLEX
++	if (sm->flex_on) {
++		flex_read(now_ms);
++	}
++#endif
+ #if CONFIG_DMR
+ 	if (sm->dmr_running) {
+ 		dmr_call_poll(now_ms);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 106295c4..b5feb9bb 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The radio core's state machine, without the RTOS: it takes requests and the time, polls board.radio and keeps
+ // the view. radio_task.c runs it in a task; the host tests run it against a fake board.
+ #ifndef RADIO_SM_H
+@@ -390,6 +391,10 @@ typedef struct {
+ 	bool p25_talk;			// the transmission runs on the voice channel granted to us
+ #endif
+ #endif
++#if CONFIG_FLEX
++	bool flex_on;			// the pager channel: the baseband tap feeds the FLEX decoder (docs/spec/flex.md 6)
++	uint32_t flex_retry_ms;		// a refused start is tried again from here
++#endif
+ #if CONFIG_AIR_RAW
+ 	bool air_bench;			// the debug link's air interface bench has the modem (RREQ_AIR_BENCH)
+ 	bool bench_keyed;		// ... and the transmitter keyed for it (RREQ_AIR_TX)
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 79bd13b4..63147d76 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The radio core's task: a request queue in front of the state machine (radio_sm.c), a status poll every
+ // RADIO_POLL_MS, the DMR call stack every RADIO_TICK_MS, and a snapshot of the view that other tasks copy under a
+ // mutex. It also implements the hotspot's radio operations (hotspot_radio_ops_t): they post requests and never wait,
+@@ -27,6 +28,9 @@
+ #if CONFIG_APRS
+ #include "aprs/aprs.h"
+ #endif
++#if CONFIG_FLEX
++#include "flex/flex_svc.h"
++#endif
+ #if CONFIG_POSITION
+ #include "position/position.h"
+ #endif
+@@ -406,8 +410,9 @@ static void data_lock(void) { vTaskSuspendAll(); }
+ static void data_unlock(void) { (void)xTaskResumeAll(); }
+ #endif
+ 
+-#if CONFIG_POSITION
+-// The position service's and the APRS engine's any-task calls (position.h, aprs.h): short copies, the same way
++#if CONFIG_POSITION || CONFIG_FLEX
++// The position service's, the APRS engine's and the pager's any-task calls (position.h, aprs.h, flex_svc.h): short
++// copies, the same way
+ static void copy_lock(void) { vTaskSuspendAll(); }
+ static void copy_unlock(void) { (void)xTaskResumeAll(); }
+ #endif
+@@ -430,6 +435,9 @@ void radio_core_start(void)
+ #if CONFIG_POSITION
+ 	position_set_lock(copy_lock, copy_unlock);
+ #endif
++#if CONFIG_FLEX
++	flex_set_lock(copy_lock, copy_unlock);
++#endif
+ #if CONFIG_DMR_DATA_CORE
+ 	dmrDataServiceSetLock(data_lock, data_unlock);
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index e97de5c1..5fb61fbb 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -217,6 +217,11 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "Mensaje APRS de "
+ 
++#: core/ui/ui_app.c
++msgctxt "FLEX_BANNER_PAGE_FOR"
++msgid "Page "
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1082,7 +1087,7 @@ msgctxt "APRS_LABEL_PACKETS"
+ msgid "Packets"
+ msgstr "Paquetes"
+ 
+-#: core/ui/ui_aprs.c
++#: core/ui/ui_aprs.c core/ui/ui_flex.c
+ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK elegir  Atrás"
+@@ -1417,6 +1422,61 @@ msgctxt "FIND_HINT"
+ msgid "PTT talk  OK open  # more"
+ msgstr "PTT hablar  OK abrir  # más"
+ 
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_TONE"
++msgid "(tone only)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_BINARY"
++msgid "(binary)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_SECURE"
++msgid "(secure)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_EMPTY"
++msgid "(empty)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_NOT_LISTENING"
++msgid "Not listening: pick a DMR channel on "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAMES"
++msgid "Listening. Frames "
++msgstr ""
++
++#: core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_EMPTY_NO_PAGES"
++msgid "No pages yet"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GONE"
++msgid "No longer kept"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAME"
++msgid ", frame "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GROUP"
++msgid " (group)"
++msgstr ""
++
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 6e7d43be..7c0aaeee 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -217,6 +217,11 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "Message APRS de "
+ 
++#: core/ui/ui_app.c
++msgctxt "FLEX_BANNER_PAGE_FOR"
++msgid "Page "
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1082,7 +1087,7 @@ msgctxt "APRS_LABEL_PACKETS"
+ msgid "Packets"
+ msgstr "Paquets"
+ 
+-#: core/ui/ui_aprs.c
++#: core/ui/ui_aprs.c core/ui/ui_flex.c
+ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK choisir  Retour"
+@@ -1417,6 +1422,61 @@ msgctxt "FIND_HINT"
+ msgid "PTT talk  OK open  # more"
+ msgstr "PTT Parler OK #+"
+ 
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_TONE"
++msgid "(tone only)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_BINARY"
++msgid "(binary)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_SECURE"
++msgid "(secure)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_EMPTY"
++msgid "(empty)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_NOT_LISTENING"
++msgid "Not listening: pick a DMR channel on "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAMES"
++msgid "Listening. Frames "
++msgstr ""
++
++#: core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_EMPTY_NO_PAGES"
++msgid "No pages yet"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GONE"
++msgid "No longer kept"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAME"
++msgid ", frame "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GROUP"
++msgid " (group)"
++msgstr ""
++
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index b4db8bf7..e8242712 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -217,6 +217,11 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "Messaggio APRS da "
+ 
++#: core/ui/ui_app.c
++msgctxt "FLEX_BANNER_PAGE_FOR"
++msgid "Page "
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1082,7 +1087,7 @@ msgctxt "APRS_LABEL_PACKETS"
+ msgid "Packets"
+ msgstr "Pacchetti"
+ 
+-#: core/ui/ui_aprs.c
++#: core/ui/ui_aprs.c core/ui/ui_flex.c
+ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK scegli  Indietro"
+@@ -1417,6 +1422,61 @@ msgctxt "FIND_HINT"
+ msgid "PTT talk  OK open  # more"
+ msgstr "PTT parla  OK apri  # altro"
+ 
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_TONE"
++msgid "(tone only)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_BINARY"
++msgid "(binary)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_SECURE"
++msgid "(secure)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_EMPTY"
++msgid "(empty)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_NOT_LISTENING"
++msgid "Not listening: pick a DMR channel on "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAMES"
++msgid "Listening. Frames "
++msgstr ""
++
++#: core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_EMPTY_NO_PAGES"
++msgid "No pages yet"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GONE"
++msgid "No longer kept"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAME"
++msgid ", frame "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GROUP"
++msgid " (group)"
++msgstr ""
++
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index b30111a9..64212183 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -219,6 +219,11 @@ msgctxt "APRS_BANNER_MSG_FROM"
+ msgid "APRS message from "
+ msgstr "APRS 信息来自 "
+ 
++#: core/ui/ui_app.c
++msgctxt "FLEX_BANNER_PAGE_FOR"
++msgid "Page "
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1084,7 +1089,7 @@ msgctxt "APRS_LABEL_PACKETS"
+ msgid "Packets"
+ msgstr "数据包"
+ 
+-#: core/ui/ui_aprs.c
++#: core/ui/ui_aprs.c core/ui/ui_flex.c
+ msgctxt "HINT_OK_CHOOSE_BACK"
+ msgid "OK choose  Back"
+ msgstr "OK 选  返回"
+@@ -1419,6 +1424,61 @@ msgctxt "FIND_HINT"
+ msgid "PTT talk  OK open  # more"
+ msgstr "PTT 通话  OK 打开  # 更多"
+ 
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_TONE"
++msgid "(tone only)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_BINARY"
++msgid "(binary)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_SECURE"
++msgid "(secure)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_TYPE_EMPTY"
++msgid "(empty)"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_NOT_LISTENING"
++msgid "Not listening: pick a DMR channel on "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAMES"
++msgid "Listening. Frames "
++msgstr ""
++
++#: core/ui/ui_flex.c core/ui/ui_menus.c
++msgctxt "FLEX_TITLE_PAGER"
++msgid "Pager"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_EMPTY_NO_PAGES"
++msgid "No pages yet"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GONE"
++msgid "No longer kept"
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_FRAME"
++msgid ", frame "
++msgstr ""
++
++#: core/ui/ui_flex.c
++msgctxt "FLEX_BODY_GROUP"
++msgid " (group)"
++msgstr ""
++
+ #: core/ui/ui_gps.c
+ msgctxt "GPS_TITLE_STATUS"
+ msgid "Status"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index c30bf5e4..a1cb5cb3 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The UI's behavior (docs/ux/information-architecture.md, docs/spec/ui.md): the navigation stack, the keys with
+ // one meaning everywhere (P3), Home, quick settings, banners and interruptions, key lock, Recent. No RTOS: ui.c
+ // runs it in the UI task and the host simulator runs it on a PC.
+@@ -732,6 +733,15 @@ static void handle_event(const ui_event_t *ev)
+ 			ui_svc_beep(UI_BEEP_MESSAGE);
+ 		vibrate(UI_VIBE_MESSAGE);
+ 		break;
++#endif
++#if CONFIG_FLEX
++	case UI_EV_FLEX_MESSAGE:
++		sb_str(&b, TR(FLEX_BANNER_PAGE_FOR, "Page "));
++		sb_u32(&b, ev->id, 7);
++		banner(UI_BANNER_FLEX, false, 0, title, ev->text);
++		if (ui_st.message_tone)
++			ui_svc_beep(UI_BEEP_MESSAGE);
++		break;
+ #endif
+ 	case UI_EV_SAVE_FAILED: {
+ 		ui_toast(ev->why != TR_NONE ? tr(ev->why) : TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
+@@ -831,6 +841,10 @@ static void banner_open(void)
+ #if CONFIG_APRS_RX
+ 	else if (kind == UI_BANNER_APRS_MESSAGE)
+ 		ui_push(SCR_MESSAGES, 0);
++#endif
++#if CONFIG_FLEX
++	else if (kind == UI_BANNER_FLEX)
++		ui_push(SCR_FLEX, 0);
+ #endif
+ 	else
+ 		ui_open_actions(&t);
+diff --git a/core/ui/ui_flex.c b/core/ui/ui_flex.c
+new file mode 100644
+index 00000000..ff5b4869
+--- /dev/null
++++ b/core/ui/ui_flex.c
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++// Tools > Pager (docs/spec/flex.md 7): the FLEX pages heard on the pager channel, newest first, and one page's whole
++// text. A new page raises a banner (# opens the list)
++#include <string.h>
++#include "config.h"
++
++#if CONFIG_FLEX
++#include "ui.h"
++#include "ui_nav.h"
++#include "ui_svc.h"
++#include "ui_screens.h"
++#include "i18n.h"
++#include "fmt.h"
++#include "flex/flex_svc.h"
++
++// --- New pages: a banner (ui_svc_poll) ---
++
++void ui_svc_flex_poll(void)
++{
++	static uint32_t seen;
++	flex_status_t s;
++	flex_svc_status(&s);
++	if (s.seq == seen) {
++		return;
++	}
++	seen = s.seq;
++	flex_entry_t e;
++	if (!flex_svc_get(0, &e)) {
++		return;
++	}
++	ui_event_t ev;
++	memset(&ev, 0, sizeof ev);
++	ev.kind = UI_EV_FLEX_MESSAGE;
++	ev.id = e.capcode[0];
++	strncpy(ev.text, e.text, sizeof ev.text - 1);
++	ui_notify(&ev);
++}
++
++// --- The list ---
++
++static uint32_t read_seq;	// the page the read screen shows
++
++static uint16_t list_count(void) { return flex_svc_count(); }
++
++// What a page without text is: its type
++static const char *type_text(uint8_t type)
++{
++	switch (type) {
++	case FLEX_T_TONE: return TR(FLEX_TYPE_TONE, "(tone only)");
++	case FLEX_T_BINARY: return TR(FLEX_TYPE_BINARY, "(binary)");
++	case FLEX_T_SECURE: return TR(FLEX_TYPE_SECURE, "(secure)");
++	default: return TR(FLEX_TYPE_EMPTY, "(empty)");
++	}
++}
++
++static void list_item(uint16_t i, ui_item_t *it)
++{
++	flex_entry_t e;
++	if (!flex_svc_get((uint8_t)i, &e)) {
++		return;
++	}
++	str_copy(it->label, sizeof it->label, e.len != 0 ? e.text : type_text(e.type));
++	it->flags |= UI_ITEM_PREVIEW;
++	if (e.flags & FLEX_F_DAMAGED) {
++		it->flags |= UI_ITEM_WARN;
++	}
++	ui_sb_age(it->value, sizeof it->value, ui_st.now_ms - e.ms);
++}
++
++static void list_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	flex_entry_t e;
++	if (flex_svc_get((uint8_t)i, &e)) {
++		read_seq = e.seq;
++		ui_push(SCR_FLEX_READ, 0);
++	}
++}
++
++// Above the rows: whether the radio listens now, and how well it hears
++static const char *list_body(void)
++{
++	static char t[64];
++	flex_status_t s;
++	flex_svc_status(&s);
++	sbuf_t b;
++	sb_init(&b, t, sizeof t);
++	if (!s.running) {
++		sb_str(&b, TR(FLEX_BODY_NOT_LISTENING, "Not listening: pick a DMR channel on "));
++		sb_u32(&b, CONFIG_FLEX_FREQ_HZ / 1000000u, 1);
++		sb_chr(&b, '.');
++		sb_u32(&b, (CONFIG_FLEX_FREQ_HZ % 1000000u) / 1000u, 3);
++		return t;
++	}
++	sb_str(&b, TR(FLEX_BODY_FRAMES, "Listening. Frames "));
++	sb_u32(&b, s.dec.frames, 1);
++	if (s.last_frame_ms != 0) {
++		sb_str(&b, ", ");
++		sb_age_long(&b, ui_st.now_ms - s.last_frame_ms);
++	}
++	return t;
++}
++
++const ui_scr_def_t ui_flex_screen = {
++	.name = "flex", .flags = SF_LIST | SF_FIELD, .prefix = TRN(FLEX_TITLE_PAGER, "Pager"),
++	.hint = TRN(HINT_OK_CHOOSE_BACK, "OK choose  Back"),
++	.empty = TRN(FLEX_EMPTY_NO_PAGES, "No pages yet"),
++	.count = list_count, .item = list_item, .select = list_select, .body = list_body,
++};
++
++// --- One page ---
++
++static uint16_t read_first, read_max;
++static char read_buf[FLEX_STORE_TEXT + 120];
++
++static void read_enter(void)
++{
++	read_first = 0;
++}
++
++// "14m ago, frame 4.010", the capcodes ("group" when a temporary address), then the text
++static const char *read_body(void)
++{
++	flex_entry_t e;
++	if (!flex_svc_find(read_seq, &e)) {
++		return TR(FLEX_BODY_GONE, "No longer kept");
++	}
++	sbuf_t b;
++	sb_init(&b, read_buf, sizeof read_buf);
++	sb_age_long(&b, ui_st.now_ms - e.ms);
++	sb_str(&b, TR(FLEX_BODY_FRAME, ", frame "));
++	sb_u32(&b, e.cycle, 1);
++	sb_chr(&b, '.');
++	sb_u32(&b, e.frame, 3);
++	sb_chr(&b, '\n');
++	for (uint8_t i = 0; i < e.ncap; i++) {
++		if (i != 0) {
++			sb_chr(&b, ' ');
++		}
++		sb_u32(&b, e.capcode[i], 7);
++	}
++	if (e.flags & FLEX_F_MORE_CAPS) {
++		sb_str(&b, " +");
++	}
++	if (e.flags & FLEX_F_GROUP) {
++		sb_str(&b, TR(FLEX_BODY_GROUP, " (group)"));
++	}
++	sb_chr(&b, '\n');
++	sb_str(&b, e.len != 0 ? e.text : type_text(e.type));
++	if (e.flags & (FLEX_F_CONTINUED | FLEX_F_CUT)) {
++		sb_str(&b, "...");
++	}
++	return read_buf;
++}
++
++static void read_draw(void)
++{
++	read_max = (uint16_t)ui_draw_text_page(ui_view(), &ui_st, TR(FLEX_TITLE_PAGER, "Pager"), read_body(),
++		&read_first, false);
++}
++
++static bool read_key(const input_event_t *ev)
++{
++	return ui_text_page_key(ev, &read_first, read_max);
++}
++
++const ui_scr_def_t ui_flex_read_screen = {
++	.name = "flex-read", .flags = SF_FIELD | SF_NO_STRIP, .key = read_key, .draw = read_draw,
++	.enter = read_enter,
++};
++#endif
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 08795365..1c13b14f 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The list screens and the screen table (information-architecture.md 4, 6, 8): the Hub with its six destinations,
+ // actions on a station, Contacts, Messages, Recent, Channels, Tools, Settings grouped by intent, the talk target
+ // picker, information pages and the one confirmation (factory reset, P7).
+@@ -57,6 +58,9 @@
+ 
+ extern const ui_scr_def_t ui_find_screen;
+ extern const ui_scr_def_t ui_aprs_screen, ui_aprs_heard_screen, ui_aprs_station_screen;	// ui_aprs.c
++#if CONFIG_FLEX
++extern const ui_scr_def_t ui_flex_screen, ui_flex_read_screen;	// ui_flex.c
++#endif
+ #if CONFIG_POSITION
+ extern const ui_scr_def_t ui_fixed_pos_screen;	// ui_position.c
+ #endif
+@@ -750,6 +754,11 @@ static bool text_page_key(const input_event_t *ev, uint16_t *first, uint16_t max
+ 	return true;
+ }
+ 
++bool ui_text_page_key(const input_event_t *ev, uint16_t *first, uint16_t max)
++{
++	return text_page_key(ev, first, max);
++}
++
+ // ======================= Messages =======================
+ 
+ #define MSG_APRS_ARG	0x8000u
+@@ -6429,7 +6438,8 @@ void ui_crash_tick(uint32_t now_ms)
+ 
+ // Every tool keeps its number on every radio and build, so a key path (OK 6 7: Diagnostics; tests/hil/test_ui.py and the
+ // user guide) is the same everywhere. A build without diagnostics skips 7, and one without satellite skips 9.
+-enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_SATELLITE, T_ZONE_OFFER, T_COUNT };
++enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_SATELLITE, T_ZONE_OFFER, T_PAGER,
++	T_COUNT };
+ 
+ // A tool this build doesn't have is left out of the list
+ static bool tool_shown(uint16_t i)
+@@ -6438,7 +6448,8 @@ static bool tool_shown(uint16_t i)
+ 	if (i == T_ZONE_OFFER)
+ 		return offer_waiting();	// 0 on the keypad: only while another radio's zone waits
+ #endif
+-	return (i != T_DIAG || CONFIG_DIAG) && i != T_ZONE_OFFER && (i != T_SATELLITE || CONFIG_SATELLITE_TLE);
++	return (i != T_DIAG || CONFIG_DIAG) && i != T_ZONE_OFFER && (i != T_SATELLITE || CONFIG_SATELLITE_TLE) &&
++	       (i != T_PAGER || CONFIG_FLEX);
+ }
+ 
+ static uint16_t tools_last;	// the highest tool's number, found on each count (the list counts before the hint)
+@@ -6484,12 +6495,14 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ 	static const tr_id_t names[] = { TRN(WORD_SCAN, "Scan"), TRN(TITLE_POSITION, "Position"), TRN(TITLE_HOTSPOT, "Hotspot"),
+ 					 TRN(TOOLS_ROW_USB_NETWORK, "USB network"), TRN(TOOLS_ROW_SFR, "Single-freq repeater"),
+ 					 TRN(TITLE_ROAMING, "Roaming"), TRN(TITLE_DIAGNOSTICS, "Diagnostics"), TRX(WORD_APRS, "APRS"),
+-					 TRN(SATELLITE_2, "Satellite"), TRN(TOOLS_ROW_SHARES_RECEIVED, "Zones/Chs Received") };
++					 TRN(SATELLITE_2, "Satellite"), TRN(TOOLS_ROW_SHARES_RECEIVED, "Zones/Chs Received"),
++					 TRN(FLEX_TITLE_PAGER, "Pager") };
+ 	uint16_t i = tools_row(row);
+ 	if (i >= T_COUNT)
+ 		return;
+ 	str_copy(it->label, sizeof it->label, tr(names[i]));
+-	item_num(it, (uint16_t)(i + 1u));	// the tool's own number, not its row (see the enum)
++	item_num(it, i == T_PAGER ? 0u : (uint16_t)(i + 1u));	// the tool's own number, not its row (see the enum);
++								// the pager has none (after the 0 of the zone offer)
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+ 	switch (i) {
+@@ -6575,6 +6588,9 @@ static void tools_select(uint16_t row, bool hold)
+ 	case T_APRS: ui_push(SCR_APRS, 0); break;
+ 	case T_ZONE_OFFER: ui_push(SCR_OFFER, 0); break;
+ 	case T_SATELLITE: ui_push(SCR_SATELLITE_PASSES, 0); break;
++#if CONFIG_FLEX
++	case T_PAGER: ui_push(SCR_FLEX, 0); break;
++#endif
+ 	default: break;
+ 	}
+ }
+@@ -8305,6 +8321,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_DIAG] = &diag_screen, [SCR_EMERGENCY] = &emergency_screen, [SCR_SCAN] = &scan_screen,
+ 	[SCR_ROAM] = &roam_screen, [SCR_APRS] = &ui_aprs_screen, [SCR_APRS_HEARD] = &ui_aprs_heard_screen,
+ 	[SCR_APRS_STATION] = &ui_aprs_station_screen,
++#if CONFIG_FLEX
++	[SCR_FLEX] = &ui_flex_screen, [SCR_FLEX_READ] = &ui_flex_read_screen,
++#endif
+ 	[SCR_ABOUT] = &about_screen,
+ #if CONFIG_POSITION
+ 	[SCR_FIXED_POS] = &ui_fixed_pos_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 3ccd1b5d..4056a7aa 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // Inside the UI: the navigation stack, the screen table and the helpers the screens share (ui_app.c, ui_menus.c,
+ // ui_find.c). Not for other packages.
+ #ifndef UI_NAV_H
+@@ -48,6 +49,9 @@ typedef enum {
+ 	SCR_SIG_CHAIN,			// Settings > Signaling tones: one event's five steps (arg = sig_event_t)
+ #if CONFIG_BACKLIGHT_TEST
+ 	SCR_BL_TEST,			// Settings > Advanced > Backlight tests
++#endif
++#if CONFIG_FLEX
++	SCR_FLEX, SCR_FLEX_READ,	// Tools > Pager: the FLEX pages heard, one page's text (ui_flex.c)
+ #endif
+ 	SCR_COUNT
+ } ui_scr_t;
+@@ -143,6 +147,8 @@ void ui_backlight_hold(int16_t percent);
+ #endif
+ void ui_go_home(void);
+ void ui_toast(const char *text);
++// Keys of a text page (ui_draw_text_page): up / down / the knob move *first within 0..max. True: used
++bool ui_text_page_key(const input_event_t *ev, uint16_t *first, uint16_t max);
+ // Save temporary channel changes and tell the user why a save cannot start
+ bool ui_try_save_channel(void);
+ void ui_dirty(void);
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 31caa729..ecef55f4 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // Home, quick settings and the boot splash, laid out from the display size (docs/ux/information-architecture.md 3, 5;
+ // docs/ux/wireframes). Regions top to bottom: status strip, place, talk target, activity, hint row.
+ #include <string.h>
+@@ -3156,7 +3157,8 @@ void ui_draw_banner(const ui_state_t *s)
+ 		gfx_text(f, 2, ty, title[i], gfx_bpp() == 1 ? fg : bn->warn ? ui_col.warn : ui_col.fg);
+ 	for (int i = 0; i < nx; i++, ty += f->h)
+ 		gfx_text(f, 2, ty, text[i], fg);
+-	const char *act = (bn->kind == UI_BANNER_MESSAGE || bn->kind == UI_BANNER_ZONE_OFFER || bn->kind == UI_BANNER_APRS_MESSAGE) ?
++	const char *act = (bn->kind == UI_BANNER_MESSAGE || bn->kind == UI_BANNER_ZONE_OFFER || bn->kind == UI_BANNER_APRS_MESSAGE ||
++			   bn->kind == UI_BANNER_FLEX) ?
+ 		TR(BANNER_HINT_OPEN, "# Open") :
+ 		(bn->kind == UI_BANNER_CALL_ALERT || bn->kind == UI_BANNER_PRIVATE) ?
+ 			TR(BANNER_HINT_ACTIONS, "# Actions") : TR(BANNER_HINT_HIDE, "Back hide");
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index 1b59d130..494a5b40 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // Screen drawing (docs/ux/wireframes): layout from the display size, no task or input code, so host tests and the
+ // host simulator can render any screen at any geometry
+ #ifndef UI_SCREENS_H
+@@ -32,6 +33,7 @@ typedef enum {
+ 	UI_BANNER_INFO,		// anything else ("Hotspot started by host. Back to stop.")
+ 	UI_BANNER_ZONE_OFFER,	// another radio offers a zone or channel: CONTEXT opens the offer
+ 	UI_BANNER_APRS_MESSAGE,	// APRS message addressed to us: CONTEXT opens the APRS messages screen
++	UI_BANNER_FLEX,		// a FLEX page heard (CONFIG_FLEX): CONTEXT opens Tools > Pager
+ } ui_banner_kind_t;
+ 
+ typedef struct {
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 753cda8f..11f7b75e 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // What the UI needs from packages it doesn't own, as thin calls. ui_svc_stub.c defines every one weakly with a
+ // harmless "not in this build" behavior, so the UI builds and runs alone; the owning package defines the real one
+ // (a strong definition replaces the weak one at link time). docs/spec/ui.md lists who owns what.
+@@ -287,6 +288,8 @@ bool ui_svc_emergency_active(void);
+ void ui_svc_emergency_poll(void);
+ // Every UI pass: fire UI_EV_APRS_MESSAGE when a new message addressed to us arrives (CONFIG_APRS_RX; weak no-op without it)
+ void ui_svc_aprs_msg_poll(void);
++// Every UI pass: fire UI_EV_FLEX_MESSAGE when a new page was heard (CONFIG_FLEX; ui_flex.c)
++void ui_svc_flex_poll(void);
+ // The emergency screen was acknowledged: the received alert is dismissed (weak no-op without dmr-ext)
+ void ui_svc_emergency_dismiss(void);
+ // The settings back to their defaults and the native codeplug area emptied (never the open-firmware codeplug or the
+@@ -511,6 +514,7 @@ typedef enum {
+ 				// says why
+ 	UI_EV_CODEPLUG_FOREIGN,	// a codeplug write is held: ask what to do with another firmware's codeplug
+ 	UI_EV_APRS_MESSAGE,	// an APRS message addressed to us: name = sender callsign, text = message text
++	UI_EV_FLEX_MESSAGE,	// a FLEX page (CONFIG_FLEX): id = its first capcode, text = its start
+ } ui_event_kind_t;
+ 
+ typedef struct {
+diff --git a/core/ui/ui_svc_data.c b/core/ui/ui_svc_data.c
+index 35c92b83..8dbb53c6 100644
+--- a/core/ui/ui_svc_data.c
++++ b/core/ui/ui_svc_data.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The ui_svc.h calls for text messages, call alert and radio check, on the DMR data service's API
+ // (core/dmr/dmr_data_api.h, safe from any task). Its events are polled (dmr_data_serial) and handed to the UI as
+ // ui_notify events, which become banners. Built only with the data core; otherwise the weak stubs stay.
+@@ -120,6 +121,9 @@ void ui_svc_poll(void)
+ #endif
+ #if CONFIG_APRS_RX
+ 	ui_svc_aprs_msg_poll();
++#endif
++#if CONFIG_FLEX
++	ui_svc_flex_poll();
+ #endif
+ 	// The event's own serial, not dmr_data_serial(): that one also moves when a message is read or deleted, and the
+ 	// last event would come again ("Message from" over "Message deleted", with its tone)
+diff --git a/docs/spec/README.md b/docs/spec/README.md
+index dac8e127..2868183a 100644
+--- a/docs/spec/README.md
++++ b/docs/spec/README.md
+@@ -16,6 +16,7 @@ Past bugs, by subsystem: [gotchas.md](gotchas.md). Contributors read [docs/dev](
+ | [radio-features.md](radio-features.md) | Scan, the FM transmit extras (tones, burst, roger beep), beeps, battery and power management |
+ | [airband-and-broadcast.md](airband-and-broadcast.md) | Air band AM receive and broadcast FM receive, chosen by the frequency |
+ | [aprs.md](aprs.md) | APRS on FM and over DMR |
++| [flex.md](flex.md) | FLEX paging receive (P2000): demodulator, frame, the pager channel, Tools > Pager |
+ | [position.md](position.md) | The radio's position: sources, settings, who reads it |
+ | [satellite.md](satellite.md) | PC-managed orbital data, satellite passes and Doppler frequency compensation |
+ | [ui.md](ui.md) | The user interface as built: screens, keys, the drawing layer ([docs/ux](../ux/) has the design) |
+diff --git a/docs/spec/flex.md b/docs/spec/flex.md
+new file mode 100644
+index 00000000..fe83242d
+--- /dev/null
++++ b/docs/spec/flex.md
+@@ -0,0 +1,177 @@
++<!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 André -->
++
++# FLEX paging receive
++
++The radio decodes FLEX pager messages on one frequency: P2000, the Dutch emergency services paging network, on
++169.650 MHz. It receives only. Switch: `CONFIG_FLEX` (`config/features.mk`, `core/config.h`). Frequency:
++`CONFIG_FLEX_FREQ_HZ` (`core/config.h`).
++
++Sources: the public descriptions of FLEX (the MIT-licensed `pagerenc` encoder, the GopherTrunk FLEX coding notes,
++the Virginia Tech FLEX decoder thesis, Motorola patents). No GPL code was read. multimon-ng was used only as a
++binary, to check the test signals.
++
++Status: host tested. **Not yet checked on a radio or on a real P2000 recording.** Items marked "unverified" follow
++from the sources and from the test signal that multimon-ng accepts, not from real traffic.
++
++## 1. Demodulator (`core/flex/flex_dec.c`)
++
++| Step | What |
++|---|---|
++| Input | discriminator samples, signed 16 bit, 8 kHz or more, any scale, DC offset allowed |
++| Filter | moving sum over one symbol (5 samples at 8 kHz): the matched filter of NRZ |
++| Slicer level | middle of an envelope (fast attack, decay about 1024 samples at 8 kHz) |
++| Clock | 32-bit phase, 2^32 a symbol. Each zero crossing is placed between two samples by linear interpolation and pulls the clock toward an edge at half a symbol: gain 1/8 while searching, 1/32 while a frame is read |
++| Cost | a few integer operations a sample, one division a crossing |
++
++## 2. Frame
++
++1600 bit/s, 2 levels. A frame is 1.875 s: sync 1 and the frame information word (90 ms), sync 2 (25 ms), 11 blocks of
++160 ms.
++
++### 2.1 Sync 1
++
++| Part | Bits | Value |
++|---|---|---|
++| Bit sync | 32 | 1010... |
++| A | 32 | speed code (16 bits) then 0xA6C6 |
++| B | 16 | 0xAAAA |
++| inverted A | 32 | ~A |
++
++The decoder matches the last 64 bits against `speed << 48 | 0xA6C6AAAA << 16 | ~speed & 0xFFFF`, with up to 3 bit
++errors, straight or inverted. Speed 0x870C is 1600 bit/s 2-level: decoded. 0xB068, 0x7B18, 0xDEA0 and 0x4C7C are
++counted (`other_speed`) and skipped. Then 16 bits (the rest of inverted A) are skipped.
++
++### 2.2 Polarity
++
++The data after sync 1 has the opposite sense of sync 1 (multimon-ng accepts the test signal only this way;
++unverified on air). The decoder reads the frame information word in the sense that this rule gives. If the checksum
++fails, it tries the other sense. The sense that works is kept for the frame.
++
++### 2.3 Frame information word
++
++One code word. Bits 4-7: cycle (0-14). Bits 8-14: frame (0-127). Checksum (3.2).
++
++### 2.4 Sync 2 and blocks
++
++Sync 2: 40 bits, skipped. Each block holds 8 code words, interleaved: bit j of word 0, of word 1, ..., of word 7,
++then bit j + 1. The first bit sent of a word is its bit 31 as written below. 11 blocks give 88 words.
++
++## 3. Code words
++
++### 3.1 BCH
++
++A word as sent, bit 31 first: 21 information bits, 10 BCH(31,21) check bits, 1 even parity bit. The information
++bits go out lowest bit first. Generator: x^10+x^9+x^8+x^6+x^5+x^3+1 (0x769).
++
++The decoder corrects 1 or 2 bit errors from the syndrome. With 2 bits corrected, a wrong parity bit refuses the word
++(3 errors). The host test checks all 1- and 2-bit errors on 5 words, and that no 3-bit error gives a wrong word.
++
++### 3.2 Checksum
++
++Frame information, block information and vector words: the six nibbles of the 21 bits (bits 0-3 ... bit 20) sum to
++0xF, modulo 16.
++
++## 4. Not done
++
++- Speeds other than 1600 bit/s 2-level, phases B to D.
++- Long addresses (two address words). They are skipped.
++- Date and time in the block information words.
++- Group membership (5.5).
++- Joining fragments of one message over frames.
++
++## 5. Fields
++
++### 5.1 Block information word (word 0)
++
++| Bits | Field |
++|---|---|
++| 0-3 | checksum |
++| 8-9 | extra block information words: the address field starts at word 1 + this |
++| 10-15 | the first vector word |
++
++### 5.2 Addresses and vectors
++
++Address word i (from the address start up to the first vector word) has its vector at the first vector word +
++(i - address start).
++
++### 5.3 Address ranges
++
++| Range | Meaning |
++|---|---|
++| 0x008001-0x1F7FFE | short address: capcode = address - 0x8000 |
++| 0x1F7800-0x1F780F (capcodes 2029568-2029583) | temporary address: a group message (unverified) |
++| others | long address word, idle (0, 0x1FFFFF) or reserved: skipped |
++
++### 5.4 Vector word
++
++| Bits | Field |
++|---|---|
++| 0-3 | checksum |
++| 4-6 | type: 0 secure, 1 instruction, 2 tone, 3 numeric, 4 special numeric, 5 alphanumeric, 6 binary, 7 numbered numeric |
++| 7-13 | first message word |
++| 14-20 | message words |
++
++### 5.5 Alphanumeric
++
++The first message word is a header: bit 10 C (continued), bits 11-12 F (fragment; 3 for the first). The other words
++carry 3 characters of 7 bits, bits 0-6 first. In a first fragment (F = 3) the first character is a signature, not
++text. ETX (0x03) ends the text. Control characters become spaces.
++
++Numeric: 4-bit digits from the first message word, table "0123456789 U -][" (unverified).
++
++Instruction vectors (type 1) assign temporary addresses to pagers. The layout is not known yet. The decoder hands
++them out; the service drops them.
++
++## 6. On the radio
++
++### 6.1 The pager channel
++
++A DMR channel on `CONFIG_FLEX_FREQ_HZ` is the pager channel. Program it receive only, 25 kHz.
++
++| Event | What the radio core does (`core/radio/radio_sm.c`) |
++|---|---|
++| tune to the pager channel, not scanning | DMR stack stops (`dmr_end`), `board.baseband->rx_start()`, decoder starts |
++| start refused | tried again after 1 s; `start_fails` counts it |
++| every poll (25 ms) and tick (10 ms) | everything the tap holds goes to the decoder |
++| PTT | refused: `TXDENY_AIR_NO_TX` ("This mode: receive only") |
++| any retune | the tap stops first (`rx_stop`), then the board changes |
++
++While the decoder runs, the poll does no squelch or DMR work (as for the air interface bench).
++
++### 6.2 The service (`core/flex/flex_svc.c`)
++
++The last 12 messages in RAM, newest first, text cut at 160 characters. The same text in the same frame to more
++capcodes is one message with up to 6 capcodes. Copies go out under the lock `flex_set_lock` installs (the radio
++task's scheduler hold).
++
++### 6.3 Memory (an STM32F4 build)
++
++| | Bytes |
++|---|---|
++| Flash | about 4.7 KB |
++| RAM | about 2.8 KB (the messages, the read screen's text) |
++| CPU RAM (CCM) | about 1.2 KB (the decoder, the tap read buffer) |
++
++## 7. UI
++
++| Where | What |
++|---|---|
++| Tools > Pager | the messages: text and age. Above: listening or not, frames read, the last frame's age |
++| OK on a message | its age, cycle.frame, capcodes ("group" for a temporary address), the whole text |
++| A new message | a banner "Page <capcode>" with its start, the message tone. # opens Tools > Pager |
++
++## 8. Tests
++
++| Test | What |
++|---|---|
++| `tests/host/flexTest.c` | code words; 3 frames through the demodulator: both polarities, ±100 ppm, DC offset, level ×0.1 to ×4, 8 / 22.05 / 48 kHz, noise |
++| `flexTest --raw FILE [RATE]` | decodes a recording (16-bit signed LE mono, discriminator audio) |
++| `flexTest --write FILE [RATE]` | writes the test frames, for multimon-ng |
++| `radioCoreTestFlex` | the pager channel in the radio core: start, a frame decoded, PTT refused, stop on retune, retry |
++
++## 9. Open
++
++1. A real P2000 recording through `flexTest --raw`: polarity rule, signature, group messages.
++2. On the radio: the tap's level at ±4.8 kHz deviation (25 kHz and 12.5 kHz channel), sensitivity.
++3. Instruction vectors: group members.
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 592b06b6..6ad0c149 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 André
+ # Copyright (c) 2026 Open25-DM32 Authors
+ ## Host unit tests for the hardware independent parts of the firmware
+ ##
+@@ -269,6 +270,11 @@ APRSLIB := $(CORE)/aprs/ax25.c $(CORE)/aprs/hdlc.c $(CORE)/aprs/afsk.c $(CORE)/a
+ aprsTest: aprsTest.c $(APRSLIB) $(NMEALIB) $(wildcard $(CORE)/aprs/*.h)
+ 	$(CC) $(CFLAGS) -o $@ aprsTest.c $(APRSLIB) $(NMEALIB) -lm
+ 
++# FLEX paging receive (code words, frames through the demodulator with noise; --raw decodes a recording)
++TESTS   += flexTest
++flexTest: flexTest.c flex_enc.h $(CORE)/flex/flex_dec.c $(CORE)/flex/flex.h
++	$(CC) $(CFLAGS) -o $@ flexTest.c $(CORE)/flex/flex_dec.c -lm
++
+ run: $(TESTS)
+ 	./spkAuxTest
+ 	./spkAuxTestMux
+@@ -312,6 +318,7 @@ run: $(TESTS)
+ 	./ipGatewayTestAir440
+ 	./sfrTest
+ 	./aprsTest
++	./flexTest | tail -1
+ 	$(PYTHON) satelliteTleTest.py
+ ifneq ($(TSHARK),)
+ 	@# Independent check of the frames the gateway sent: no malformed packets or bad checksums
+@@ -368,6 +375,14 @@ TESTS   += radioCoreTestModemVoice
+ radioCoreTestModemVoice: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+                          $(CORE)/ui/ui_svc.h
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 -DFAKE_MODEM_VOICE=1 -o $@ $(RCORE) -lm
++
++# The same with FLEX paging receive (CONFIG_FLEX): a fake baseband tap gives the pager channel a frame
++TESTS   += radioCoreTestFlex
++radioCoreTestFlex: $(RCORE) flex_enc.h $(CORE)/flex/flex_dec.c $(CORE)/flex/flex_svc.c $(wildcard $(CORE)/flex/*.h) \
++                   $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h $(CORE)/ui/ui_svc.h
++	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
++		-DCONFIG_FLEX=1 -o $@ $(RCORE) $(CORE)/flex/flex_dec.c $(CORE)/flex/flex_svc.c -lm
++
+ # The same with air band receive off (CONFIG_AM_RX=0)
+ TESTS   += radioCoreTestNoAm
+ radioCoreTestNoAm: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+diff --git a/tests/host/flexTest.c b/tests/host/flexTest.c
+new file mode 100644
+index 00000000..4ea1e85a
+--- /dev/null
++++ b/tests/host/flexTest.c
+@@ -0,0 +1,245 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++/*
++ * Host tests for FLEX receive (core/flex, docs/spec/flex.md 8): code words (encode, one and two bit errors corrected,
++ * three refused), the checksum, and whole frames built here, modulated as discriminator audio at 8 kHz with noise,
++ * a clock error, a DC offset, a smaller or larger deviation and either polarity, then decoded.
++ *
++ *   ./flexTest                      the tests
++ *   ./flexTest --raw FILE [RATE]    decode a recording: 16-bit signed little endian mono discriminator audio at RATE
++ *                                   (default 8000), one line per message
++ *   ./flexTest --write FILE [RATE]  write the test frames as such a recording (for an independent decoder)
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include "flex/flex.h"
++
++static int fails, checks;
++
++#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++	printf(__VA_ARGS__); printf("\n"); } } while (0)
++
++#include "flex_enc.h"
++
++// --- Collecting messages ---
++
++#define GOT_MAX 64
++static flex_msg_t got[GOT_MAX];
++static unsigned ngot;
++
++static void on_msg(const flex_msg_t *m, void *ctx)
++{
++	(void)ctx;
++	if (ngot < GOT_MAX) {
++		got[ngot++] = *m;
++	}
++}
++
++static void print_msg(const flex_msg_t *m, void *ctx)
++{
++	(void)ctx;
++	static const char *types[] = { "SEC", "INS", "TON", "NUM", "SNM", "ALN", "BIN", "NNM" };
++	printf("FLEX|%02u.%03u|%09u|%s%s%s|%s\n", m->cycle, m->frame, (unsigned)m->capcode, types[m->type & 7u],
++	       m->group ? ",GRP" : "", m->damaged ? ",ERR" : "", m->text);
++}
++
++// --- Tests ---
++
++static void test_words(void)
++{
++	// Every one and two bit error over a few words is corrected; three are refused or never miscorrected silently
++	uint32_t infos[] = { 0, 0x1FFFFFu, 0x8000u + 1420059u, 0x123456u & 0x1FFFFFu, 0x0ABCDEu };
++	for (unsigned k = 0; k < sizeof infos / sizeof infos[0]; k++) {
++		uint32_t w = flex_word_encode(infos[k]);
++		uint8_t fixed = 9;
++		CHECK(flex_word_decode(w, &fixed) == (int32_t)infos[k] && fixed == 0, "clean word %u", k);
++		for (unsigned i = 0; i < 32u; i++) {
++			CHECK(flex_word_decode(w ^ (1u << i), &fixed) == (int32_t)infos[k] && fixed == 1,
++			      "one error %u bit %u", k, i);
++			for (unsigned j = i + 1u; j < 32u; j++) {
++				int32_t r = flex_word_decode(w ^ (1u << i) ^ (1u << j), &fixed);
++				CHECK(r == (int32_t)infos[k] && fixed == 2, "two errors %u bits %u %u", k, i, j);
++			}
++		}
++		unsigned wrong = 0;
++		for (unsigned i = 0; i < 32u; i++) {
++			for (unsigned j = i + 1u; j < 32u; j++) {
++				for (unsigned q = j + 1u; q < 32u; q++) {
++					int32_t r = flex_word_decode(w ^ (1u << i) ^ (1u << j) ^ (1u << q), NULL);
++					wrong += r >= 0 && r != (int32_t)infos[k];
++				}
++			}
++		}
++		CHECK(wrong == 0, "three errors: %u wrong words accepted for %u", wrong, k);
++	}
++	CHECK(flex_checksum_ok(with_checksum(0x5A3u << 8)), "checksum");
++	CHECK(!flex_checksum_ok(with_checksum(0x5A3u << 8) ^ 0x10u), "checksum catches a change");
++}
++
++static const page_t pages[] = {
++	{ 1420059u, FLEX_T_ALPHA, "A1 Brand woning Kerkstraat Genemuiden 123456", false, false },
++	{ 2029568u, FLEX_T_ALPHA, "P 2 Test groep", false, false },
++	{ 1234u, FLEX_T_TONE, "", false, false },
++	{ 999999u, FLEX_T_ALPHA, "AB", false, false },
++	{ 77u, FLEX_T_ALPHA, "deel twee", true, true },
++};
++#define NPAGES (sizeof pages / sizeof pages[0])
++
++static uint8_t bitbuf[3u * 3200u];
++static int16_t samples[3u * 3200u * 32u];
++
++// Three frames back to back, after silence, decoded in chunks of 37 samples
++static unsigned run(const mod_t *mo, uint16_t speed, flex_stats_t *st)
++{
++	size_t nb = 0;
++	memset(bitbuf, 0, 200);
++	nb = 200;	// carrier before the first frame (the receiver settles)
++	for (uint8_t f = 0; f < 3u; f++) {
++		nb += frame_bits(bitbuf + nb, 4, (uint8_t)(10u + f), pages, NPAGES, speed);
++	}
++	memset(bitbuf + nb, 0, 32);
++	nb += 32;	// the filter's delay: the last bits need samples after them
++	size_t ns = modulate(mo, bitbuf, nb, samples, sizeof samples / sizeof samples[0]);
++	static flex_dec_t d;
++	flex_dec_init(&d, (uint32_t)mo->rate, on_msg, NULL);
++	ngot = 0;
++	for (size_t i = 0; i < ns; i += 37u) {
++		flex_dec_samples(&d, samples + i, (uint32_t)(ns - i < 37u ? ns - i : 37u));
++	}
++	if (st != NULL) {
++		*st = d.stats;
++	}
++	return ngot;
++}
++
++static bool frame_ok(unsigned base)
++{
++	if (base + NPAGES > ngot) {
++		return false;
++	}
++	for (unsigned i = 0; i < NPAGES; i++) {
++		const flex_msg_t *m = &got[base + i];
++		if (m->capcode != pages[i].capcode || m->type != pages[i].type || strcmp(m->text, pages[i].text) != 0 ||
++		    m->fragment != pages[i].fragment || m->continued != pages[i].continued || m->damaged) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void test_frames(void)
++{
++	mod_t base = { 8000.0, 1600.0, 8000.0, 0.0, 0.0, false };
++	flex_stats_t st;
++	unsigned n = run(&base, 0x870Cu, &st);
++	CHECK(n == 3u * NPAGES && frame_ok(0) && frame_ok(NPAGES) && frame_ok(2u * NPAGES),
++	      "clean: %u messages, frames %u, fiw_bad %u", n, (unsigned)st.frames, (unsigned)st.fiw_bad);
++	if (n > 0) {
++		CHECK(got[0].cycle == 4 && got[0].frame == 10 && !got[0].group && got[1].group,
++		      "cycle %u frame %u group %d %d", got[0].cycle, got[0].frame, got[0].group, got[1].group);
++	}
++	CHECK(st.inverted, "data polarity learned");
++
++	mod_t inv = base;
++	inv.invert = true;
++	n = run(&inv, 0x870Cu, &st);
++	CHECK(n == 3u * NPAGES && frame_ok(0) && !st.inverted, "inverted receiver: %u messages", n);
++
++	// Other speeds are counted, not decoded
++	n = run(&base, 0xB068u, &st);
++	CHECK(n == 0 && st.other_speed == 3u, "3200/2 skipped: %u messages, %u other", n, (unsigned)st.other_speed);
++
++	// Rates, clock error, offset, level
++	static const struct { double rate, baud, amp, dc; } var[] = {
++		{ 8000.0, 1600.0 * (1.0 + 100e-6), 8000.0, 0.0 },
++		{ 8000.0, 1600.0 * (1.0 - 100e-6), 8000.0, 0.0 },
++		{ 8000.0, 1600.0, 8000.0, 3000.0 },
++		{ 8000.0, 1600.0, 8000.0, -5000.0 },
++		{ 8000.0, 1600.0, 800.0, 0.0 },
++		{ 8000.0, 1600.0, 30000.0, 0.0 },
++		{ 22050.0, 1600.0, 8000.0, 0.0 },
++		{ 48000.0, 1600.0, 8000.0, 1000.0 },
++	};
++	for (unsigned i = 0; i < sizeof var / sizeof var[0]; i++) {
++		mod_t mo = { var[i].rate, var[i].baud, var[i].amp, var[i].dc, 0.0, false };
++		n = run(&mo, 0x870Cu, &st);
++		CHECK(n == 3u * NPAGES && frame_ok(0) && frame_ok(2u * NPAGES), "variant %u: %u messages", i, n);
++	}
++
++	// Noise: the frames decode at a moderate level (counts printed for the record)
++	static const double noise[] = { 0.2, 0.35, 0.5, 0.7 };
++	for (unsigned i = 0; i < sizeof noise / sizeof noise[0]; i++) {
++		mod_t mo = base;
++		mo.noise = noise[i];
++		unsigned good = 0;
++		n = run(&mo, 0x870Cu, &st);
++		for (unsigned f = 0; f < 3u; f++) {
++			good += frame_ok(f * NPAGES);
++		}
++		printf("# noise %.2f: %u of 3 frames whole, %u messages, words %u corrected %u bad %u\n", noise[i], good,
++		       n, (unsigned)st.words, (unsigned)st.corrected, (unsigned)st.bad);
++		if (noise[i] <= 0.35) {
++			CHECK(good == 3u, "noise %.2f: %u of 3 frames", noise[i], good);
++		}
++	}
++}
++
++static int write_file(const char *path, double rate)
++{
++	mod_t mo = { rate, 1600.0, 8000.0, 0.0, 0.0, false };
++	size_t nb = 200;
++	memset(bitbuf, 0, nb);
++	for (uint8_t f = 0; f < 3u; f++) {
++		nb += frame_bits(bitbuf + nb, 4, (uint8_t)(10u + f), pages, NPAGES, 0x870Cu);
++	}
++	memset(bitbuf + nb, 0, 200);
++	nb += 200;
++	size_t ns = modulate(&mo, bitbuf, nb, samples, sizeof samples / sizeof samples[0]);
++	FILE *f = fopen(path, "wb");
++	if (f == NULL || fwrite(samples, 2, ns, f) != ns) {
++		perror(path);
++		return 1;
++	}
++	fclose(f);
++	return 0;
++}
++
++static int read_file(const char *path, uint32_t rate)
++{
++	FILE *f = fopen(path, "rb");
++	if (f == NULL) {
++		perror(path);
++		return 1;
++	}
++	static flex_dec_t d;
++	flex_dec_init(&d, rate, print_msg, NULL);
++	int16_t buf[1024];
++	size_t n;
++	while ((n = fread(buf, 2, 1024, f)) > 0) {
++		flex_dec_samples(&d, buf, (uint32_t)n);
++	}
++	fclose(f);
++	const flex_stats_t *s = &d.stats;
++	fprintf(stderr, "# syncs %u (other speed %u), frames %u, fiw bad %u, biw bad %u, words %u corrected %u bad %u, "
++		"messages %u, inverted %d\n", (unsigned)s->syncs, (unsigned)s->other_speed, (unsigned)s->frames,
++		(unsigned)s->fiw_bad, (unsigned)s->biw_bad, (unsigned)s->words, (unsigned)s->corrected, (unsigned)s->bad,
++		(unsigned)s->messages, s->inverted);
++	return 0;
++}
++
++int main(int argc, char **argv)
++{
++	if (argc >= 3 && strcmp(argv[1], "--raw") == 0) {
++		return read_file(argv[2], argc >= 4 ? (uint32_t)atoi(argv[3]) : 8000u);
++	}
++	if (argc >= 3 && strcmp(argv[1], "--write") == 0) {
++		return write_file(argv[2], argc >= 4 ? atof(argv[3]) : 8000.0);
++	}
++	test_words();
++	test_frames();
++	printf("# %s: %d checks, %d failed\n", fails == 0 ? "PASSED" : "FAILED", checks, fails);
++	return fails != 0;
++}
+diff --git a/tests/host/flex_enc.h b/tests/host/flex_enc.h
+new file mode 100644
+index 00000000..070592f8
+--- /dev/null
++++ b/tests/host/flex_enc.h
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 André
++// Test signals for FLEX receive (flexTest.c, radioCoreTest.c): frames built from pages, modulated as a discriminator
++// gives them. Static functions: each test includes it once
++#ifndef FLEX_ENC_H
++#define FLEX_ENC_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include <math.h>
++#include "flex/flex.h"
++
++// --- A frame encoder (the same fields the decoder reads; docs/spec/flex.md) ---
++
++static uint32_t with_checksum(uint32_t x)
++{
++	uint32_t sum = 0;
++	for (unsigned i = 4; i < 21u; i += 4u) {
++		sum += (x >> i) & 0xFu;
++	}
++	return x | ((0xFu - sum) & 0xFu);
++}
++
++typedef struct {
++	uint32_t capcode;
++	uint8_t type;
++	const char *text;
++	bool fragment;		// a later fragment: no signature
++	bool continued;
++} page_t;
++
++static size_t put_bits(uint8_t *bits, size_t at, uint64_t v, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		bits[at++] = (uint8_t)((v >> (n - 1u - i)) & 1u);
++	}
++	return at;
++}
++
++// One frame as bits, levels in sense: sync 1 as the bits say, data inverted (docs/spec/flex.md 2.2). Returns the
++// bits written; flip[] marks data bits to flip (errors), may be NULL
++static size_t frame_bits(uint8_t *bits, uint8_t cycle, uint8_t frame, const page_t *pages, unsigned n,
++			 uint16_t speed)
++{
++	size_t at = 0;
++	for (unsigned i = 0; i < 32u; i++) {
++		bits[at++] = (uint8_t)(i & 1u ? 0 : 1);
++	}
++	uint32_t a = ((uint32_t)speed << 16) | 0xA6C6u;
++	at = put_bits(bits, at, a, 32);
++	at = put_bits(bits, at, 0xAAAAu, 16);
++	at = put_bits(bits, at, ~a, 32);
++	size_t data_from = at;
++	at = put_bits(bits, at, flex_word_encode(with_checksum(((uint32_t)frame << 8) | ((uint32_t)cycle << 4))), 32);
++	for (unsigned i = 0; i < 40u; i++) {
++		bits[at++] = (uint8_t)(i & 1u ? 0 : 1);
++	}
++	uint32_t words[FLEX_WORDS];
++	unsigned w = 0;
++	unsigned v0 = 1u + n;
++	words[w++] = with_checksum(v0 << 10);	// one block information word: addresses from word 1
++	for (unsigned i = 0; i < n; i++) {
++		words[w++] = pages[i].capcode + 0x8000u;
++	}
++	uint32_t msg[FLEX_WORDS];
++	unsigned m = 0;
++	unsigned start = v0 + n;
++	for (unsigned i = 0; i < n; i++) {
++		const page_t *p = &pages[i];
++		unsigned len = 0, at0 = m;
++		if (p->type == FLEX_T_ALPHA) {
++			msg[m++] = ((p->continued ? 1u : 0u) << 10) | ((p->fragment ? 0u : 3u) << 11);
++			char ch[FLEX_TEXT_MAX + 2];
++			size_t k = 0;
++			if (!p->fragment) {
++				ch[k++] = 0x55;		// the signature
++			}
++			for (const char *c = p->text; *c != 0; c++) {
++				ch[k++] = *c;
++			}
++			for (size_t j = 0; j < k; j += 3u) {
++				uint32_t x = 0;
++				for (unsigned q = 0; q < 3u; q++) {
++					uint32_t c = j + q < k ? (uint8_t)ch[j + q] : 0x03u;
++					x |= (c & 0x7Fu) << (7u * q);
++				}
++				msg[m++] = x;
++			}
++		}
++		len = m - at0;
++		words[w++] = with_checksum((len << 14) | ((start + at0) << 7) | ((uint32_t)p->type << 4));
++	}
++	for (unsigned i = 0; i < m; i++) {
++		words[w++] = msg[i];
++	}
++	for (unsigned i = 0; w < FLEX_WORDS; i++) {
++		words[w++] = i & 1u ? 0x1FFFFFu : 0u;	// idle
++	}
++	uint32_t enc[FLEX_WORDS];
++	for (unsigned i = 0; i < FLEX_WORDS; i++) {
++		enc[i] = flex_word_encode(words[i]);
++	}
++	for (unsigned b = 0; b < FLEX_WORDS / 8u; b++) {
++		for (unsigned j = 0; j < 32u; j++) {
++			for (unsigned k = 0; k < 8u; k++) {
++				bits[at++] = (uint8_t)((enc[b * 8u + k] >> (31u - j)) & 1u);
++			}
++		}
++	}
++	// Everything after sync 1 goes out inverted
++	for (size_t i = data_from; i < at; i++) {
++		if (i < data_from + 32u || i >= data_from + 72u) {
++			bits[i] ^= 1u;
++		}
++	}
++	return at;
++}
++
++// --- Modulation: NRZ levels as a discriminator gives them, a little low-pass, noise ---
++
++static uint32_t rnd_state = 12345u;
++
++static double rnd_unit(void)
++{
++	rnd_state = rnd_state * 1103515245u + 12345u;
++	return ((rnd_state >> 8) & 0xFFFFu) / 65536.0;
++}
++
++static double gauss(void)
++{
++	double u1 = rnd_unit() + 1e-9, u2 = rnd_unit();
++	return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
++}
++
++typedef struct {
++	double rate;		// samples a second
++	double baud;		// symbols a second (clock error)
++	double amp;		// the deviation as a sample level
++	double dc;		// offset (a carrier off frequency)
++	double noise;		// noise rms as a fraction of amp
++	bool invert;		// the receiver's polarity
++} mod_t;
++
++// Bits to samples; returns the samples written
++static size_t modulate(const mod_t *mo, const uint8_t *bits, size_t nbits, int16_t *out, size_t max)
++{
++	size_t n = 0;
++	double t = 0.0, lp = 0.0;
++	double step = mo->baud / mo->rate;
++	double alpha = 1.0 - exp(-2.0 * M_PI * 2400.0 / mo->rate);	// the receiver's audio band
++	while (t < (double)nbits && n < max) {
++		double lvl = bits[(size_t)t] ? 1.0 : -1.0;
++		if (mo->invert) {
++			lvl = -lvl;
++		}
++		lp += alpha * (lvl - lp);
++		double v = lp * mo->amp + mo->dc + gauss() * mo->noise * mo->amp;
++		out[n++] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
++		t += step;
++	}
++	return n;
++}
++
++#endif
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 8ecf5889..b0c0ad79 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 André
+ // The radio core's state machine (core/radio/radio_sm.c) against a fake board and a fake codeplug
+ #include "input/input.h"
+ #include "input/keyassign.h"
+@@ -50,6 +51,10 @@ extern board_t board;	// what the core's inline helpers read (ref_trim.h): the w
+ #include "radio/radio_trunk.h"
+ #include "codeplug/codeplug_tag.h"
+ #include "codeplug/codeplug_records.h"
++#if CONFIG_FLEX
++#include "flex/flex_svc.h"
++#include "flex_enc.h"
++#endif
+ #include "dmr/fec/dmrCach.h"
+ #include "dmr/trunk/t3_pdu.h"
+ #include "dmr/trunk/t3_sys.h"
+@@ -547,11 +552,57 @@ static void air_step(void);	// with the far radio's engine, below
+ static bool far_on_air(void) { return false; }
+ #endif
+ 
++#if CONFIG_FLEX
++// A baseband tap (hal_baseband.h) that gives FLEX frames at 8 kHz as the clock runs: the pager channel's input
++static struct {
++	bool on;
++	int starts, stops;
++	bool refuse;
++	uint32_t t0;		// the clock at the start
++	uint32_t pos;		// samples read
++	uint32_t n;		// samples in the signal
++} bb;
++static int16_t bb_sig[4u * 3200u * 5u];
++
++static bool bb_start(void)
++{
++	if (bb.refuse) {
++		return false;
++	}
++	bb.on = true;
++	bb.starts++;
++	bb.t0 = now;
++	bb.pos = 0;
++	return true;
++}
++static void bb_stop(void) { bb.on = false; bb.stops++; }
++static uint16_t bb_read(int16_t *buf, uint16_t max)
++{
++	if (!bb.on) {
++		return 0;
++	}
++	uint32_t due = (now - bb.t0) * 8u;	// 8 samples a millisecond
++	if (due > bb.n) {
++		due = bb.n;
++	}
++	uint32_t k = due - bb.pos < max ? due - bb.pos : max;
++	memcpy(buf, bb_sig + bb.pos, k * 2u);
++	bb.pos += k;
++	return (uint16_t)k;
++}
++static const hal_baseband_t fake_bb = {
++	.rx_rate_hz = 8000, .rx_channels = 1, .rx_lo_hz = 0, .rx_hi_hz = 3400, .rx_start = bb_start, .rx_read = bb_read,
++	.rx_stop = bb_stop,
++};
++void ui_svc_flex_poll(void) {}	// ui_flex.c's: not in this test
++#endif
++
+ // FAKE_MODEM_VOICE: a modem that plays the voice itself (CAP_MODEM_VOICE); that build runs test_modem_voice only
+ #ifndef FAKE_MODEM_VOICE
+ #define FAKE_MODEM_VOICE	0
+ #endif
+ 
++
+ board_t board = {
+ 	.name = "fake",
+ 	.hwopts = fake_hwopts,
+@@ -581,6 +632,9 @@ board_t board = {
+ 	.air = &fake_air0,
+ #endif
+ 	.flash = &sim_flash,		// no map until test_factory_reset: RAM only, as on a radio without one
++#if CONFIG_FLEX
++	.baseband = &fake_bb,
++#endif
+ };
+ 
+ // ---- fake codeplug ----
+@@ -1573,6 +1627,80 @@ static void test_tx(void)
+ 	req(RREQ_PTT, 0);
+ }
+ 
++#if CONFIG_FLEX
++// The pager channel (docs/spec/flex.md 6): a DMR channel on CONFIG_FLEX_FREQ_HZ stops the DMR stack, feeds the tap's
++// samples to the decoder, refuses PTT; any other channel stops the tap first
++static void test_flex(void)
++{
++	static const page_t pages[] = {
++		{ 1420059u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false },
++		{ 1420060u, FLEX_T_ALPHA, "A1 Brand Genemuiden", false, false },
++		{ 123456u, FLEX_T_ALPHA, "Test", false, false },
++	};
++	static uint8_t bits[3u * 3200u];
++	size_t nb = 100;
++	memset(bits, 0, nb);
++	nb += frame_bits(bits + nb, 2, 7, pages, 3, 0x870Cu);
++	memset(bits + nb, 0, 64);
++	nb += 64;
++	mod_t mo = { 8000.0, 1600.0, 6000.0, 500.0, 0.05, false };
++	bb.n = (uint32_t)modulate(&mo, bits, nb, bb_sig, sizeof bb_sig / sizeof bb_sig[0]);
++	bb.starts = bb.stops = 0;
++	bb.refuse = false;
++	flex_svc_clear();
++
++	setup_codeplug();
++	add(3, "P2000", CONFIG_FLEX_FREQ_HZ, RADIO_MODE_DMR, true, 0);
++	start();
++	CHECK(!sm.flex_on && bb.starts == 0);
++	req(RREQ_CH_STEP, 1);
++	req(RREQ_CH_STEP, 1);
++	CHECK(sm.view.channel_number == 3 && sm.board_mode == RADIO_MODE_DMR);
++	CHECK(sm.flex_on && bb.on && bb.starts == 1 && !sm.dmr_running && !sm.view.dmr.active);
++	flex_status_t st;
++	flex_svc_status(&st);
++	CHECK(st.running);
++	poll_for(2500);		// the frame is 1.875 s
++	CHECK(flex_svc_count() == 2);
++	flex_entry_t e;
++	CHECK(flex_svc_get(1, &e) && e.ncap == 2 && e.capcode[0] == 1420059u && e.capcode[1] == 1420060u &&
++	      strcmp(e.text, "A1 Brand Genemuiden") == 0 && e.cycle == 2 && e.frame == 7);
++	CHECK(flex_svc_get(0, &e) && e.ncap == 1 && e.capcode[0] == 123456u && strcmp(e.text, "Test") == 0);
++	flex_svc_status(&st);
++	CHECK(st.dec.frames == 1 && st.last_frame_ms != 0);
++
++	// Receive only, whatever the channel says
++	int tx = hw.tx_calls;
++	req(RREQ_PTT, 1);
++	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_AIR_NO_TX && hw.tx_calls == tx && sm.flex_on);
++	req(RREQ_PTT, 0);
++	CHECK(sm.view.state == RS_IDLE && sm.flex_on);
++
++	// Away: the tap stops before the board changes; back: it starts again
++	req(RREQ_CH_STEP, 1);
++	CHECK(sm.view.channel_number == 4 && !sm.flex_on && !bb.on && bb.stops == 1);
++	flex_svc_status(&st);
++	CHECK(!st.running && sim.started);
++	req(RREQ_CH_STEP, -1);
++	CHECK(sm.view.channel_number == 3 && sm.flex_on && bb.starts == 2);
++
++	// A start the board refuses is tried again a second later
++	req(RREQ_CH_STEP, 1);
++	bb.refuse = true;
++	req(RREQ_CH_STEP, -1);
++	CHECK(sm.view.channel_number == 3 && !sm.flex_on);
++	poll_for(500);
++	CHECK(!sm.flex_on);
++	bb.refuse = false;
++	poll_for(600);
++	CHECK(sm.flex_on);
++	flex_svc_status(&st);
++	CHECK(st.start_fails == 1);
++	req(RREQ_CH_STEP, 1);
++	CHECK(!sm.flex_on);
++}
++#endif
++
+ // A transmission that starts while a deny still flashes ends the flash: red shows the air, not the refusal before
+ static void test_deny_flash_then_tx(void)
+ {
+@@ -13324,6 +13452,9 @@ int main(void)
+ 	test_squelch_step();
+ 	test_squelch_voice_peak();
+ 	test_parked_kind();
++#if CONFIG_FLEX
++	test_flex();
++#endif
+ 	test_tx();
+ 	test_deny_flash_then_tx();
+ 	test_timeout();

@@ -1,0 +1,148 @@
+From 3ffb0aaaf65ff95ea63035f81fab696081de71f5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9?= <77672997+mattencode@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:30:05 +0000
+Subject: [PATCH 7/7] FLEX: faster sync search and word decoding, less RAM on
+ the radio
+
+The sync search counts the 32 bits every sync 1 shares first, so a bit costs one count instead of ten. The
+single-bit syndromes are a constant table. On the radio the symbol filter holds 8 samples (16-bit) and the message
+text 161 characters (the service keeps 160). Decoding is unchanged: flexTest and radioCoreTestFlex give the same
+results.
+---
+ core/flex/flex.h     | 11 +++++++--
+ core/flex/flex_dec.c | 53 ++++++++++++++++++++++++++------------------
+ 2 files changed, 41 insertions(+), 23 deletions(-)
+
+diff --git a/core/flex/flex.h b/core/flex/flex.h
+index 0ee383ed..27dbefd6 100644
+--- a/core/flex/flex.h
++++ b/core/flex/flex.h
+@@ -16,8 +16,15 @@
+ #define FLEX_BAUD		1600u
+ #define FLEX_WORDS		88u		// code words in one phase of a frame at 1600 bit/s (11 blocks of 8)
+ #define FLEX_GROUP_BASE		2029568u	// capcode of temporary address 0 (0x1F7800 less 32768)
++#ifdef RFOUNDRY_BOARD_ID
++// On the radio: the pager service keeps 160 characters (flex_svc.h FLEX_STORE_TEXT), one more tells it the text was
++// longer; the baseband tap runs at 8 kHz (5 samples a symbol)
++#define FLEX_TEXT_MAX		161u
++#define FLEX_FILTER_MAX		8u
++#else
+ #define FLEX_TEXT_MAX		260u		// characters in one message: 87 words of 3 at most, less its header
+-#define FLEX_FILTER_MAX		32u		// symbol filter length limit: one symbol at 51.2 kHz
++#define FLEX_FILTER_MAX		32u		// symbol filter length limit: one symbol at 51.2 kHz (recordings)
++#endif
+ 
+ // Message types: the vector word's type field (docs/spec/flex.md 5.4)
+ typedef enum {
+@@ -68,7 +75,7 @@ typedef struct {
+ 	// --- demodulator ---
+ 	uint32_t inc;			// symbol clock: 2^32 per symbol, added each sample
+ 	uint32_t phase;			// a symbol is sampled when this wraps
+-	int32_t box[FLEX_FILTER_MAX];	// one symbol long moving sum (the matched filter of NRZ)
++	int16_t box[FLEX_FILTER_MAX];	// one symbol long moving sum (the matched filter of NRZ)
+ 	int32_t box_sum;
+ 	uint8_t box_len, box_at;
+ 	int32_t hi, lo;			// envelope of the filtered signal: the slicer level is their middle
+diff --git a/core/flex/flex_dec.c b/core/flex/flex_dec.c
+index b92293bf..daa959a9 100644
+--- a/core/flex/flex_dec.c
++++ b/core/flex/flex_dec.c
+@@ -11,14 +11,21 @@
+ // lowest bit first; the 10 check bits follow, then the even parity bit
+ #define BCH_GEN		0x769u
+ 
++// The 21 information bits in reverse order: a 32-bit reverse (one RBIT on a Cortex-M), then the top 21 bits
+ static uint32_t rev21(uint32_t v)
+ {
+-	uint32_t r = 0;
+-	for (unsigned i = 0; i < 21u; i++) {
+-		r = (r << 1) | (v & 1u);
+-		v >>= 1;
+-	}
+-	return r;
++#if defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)
++	uint32_t r;
++	__asm__("rbit %0, %1" : "=r"(r) : "r"(v));
++#else
++	uint32_t r = v;
++	r = ((r >> 1) & 0x55555555u) | ((r & 0x55555555u) << 1);
++	r = ((r >> 2) & 0x33333333u) | ((r & 0x33333333u) << 2);
++	r = ((r >> 4) & 0x0F0F0F0Fu) | ((r & 0x0F0F0F0Fu) << 4);
++	r = ((r >> 8) & 0x00FF00FFu) | ((r & 0x00FF00FFu) << 8);
++	r = (r >> 16) | (r << 16);
++#endif
++	return (r >> 11) & 0x1FFFFFu;
+ }
+ 
+ // The remainder of a 31-bit word divided by the generator
+@@ -32,14 +39,16 @@ static uint32_t bch_rem(uint32_t c)
+ 	return c & 0x3FFu;
+ }
+ 
++// The syndrome of one wrong bit at each position: bch_rem(1 << i)
++static const uint16_t SYN1[31] = {
++	0x001u, 0x002u, 0x004u, 0x008u, 0x010u, 0x020u, 0x040u, 0x080u, 0x100u, 0x200u, 0x369u, 0x1BBu, 0x376u, 0x185u,
++	0x30Au, 0x17Du, 0x2FAu, 0x29Du, 0x253u, 0x3CFu, 0x0F7u, 0x1EEu, 0x3DCu, 0x0D1u, 0x1A2u, 0x344u, 0x1E1u, 0x3C2u,
++	0x0EDu, 0x1DAu, 0x3B4u,
++};
++
+ static unsigned ones(uint32_t v)
+ {
+-	unsigned n = 0;
+-	while (v != 0) {
+-		v &= v - 1u;
+-		n++;
+-	}
+-	return n;
++	return (unsigned)__builtin_popcount(v);
+ }
+ 
+ static unsigned ones64(uint64_t v)
+@@ -60,21 +69,17 @@ int32_t flex_word_decode(uint32_t raw, uint8_t *fixed)
+ 	uint32_t s = bch_rem(c);
+ 	uint8_t n = 0;
+ 	if (s != 0) {
+-		// One error: the syndrome of one bit. Two: of two bits. A table of 31 syndromes would save the divisions;
+-		// a frame has 88 words, so the time doesn't matter
+-		uint32_t syn[31];
+-		for (unsigned i = 0; i < 31u; i++) {
+-			syn[i] = bch_rem(1u << i);
+-		}
++		// One error: the syndrome of one bit. Two: of two bits (the syndromes all differ, so one pair at most)
+ 		for (unsigned i = 0; i < 31u && n == 0; i++) {
+-			if (syn[i] == s) {
++			if (SYN1[i] == s) {
+ 				c ^= 1u << i;
+ 				n = 1;
+ 			}
+ 		}
+ 		for (unsigned i = 0; i < 31u && n == 0; i++) {
++			uint32_t t = s ^ SYN1[i];
+ 			for (unsigned j = i + 1u; j < 31u; j++) {
+-				if ((syn[i] ^ syn[j]) == s) {
++				if (SYN1[j] == t) {
+ 					c ^= (1u << i) | (1u << j);
+ 					n = 2;
+ 					break;
+@@ -178,6 +183,12 @@ void flex_dec_bit(flex_dec_t *d, bool bit)
+ 	d->sr = (d->sr << 1) | (bit ? 1u : 0u);
+ 	switch (d->state) {
+ 	case ST_SEARCH: {
++		// Every sync 1 has the same 32 bits in the middle: a few errors there (or a few right bits, inverted) or no
++		// sync of any speed. One count a bit instead of ten
++		unsigned mid = ones((uint32_t)(d->sr >> 16) ^ (uint32_t)(SYNC_FIXED >> 16));
++		if (mid > SYNC_ERRORS && mid < 32u - SYNC_ERRORS) {
++			return;
++		}
+ 		int m = sync_match(d->sr, SPEED_1600_2);
+ 		if (m != 0) {
+ 			d->stats.syncs++;
+@@ -443,7 +454,7 @@ void flex_dec_samples(flex_dec_t *d, const int16_t *s, uint32_t n)
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		int32_t x = s[i];
+ 		d->box_sum += x - d->box[d->box_at];
+-		d->box[d->box_at] = x;
++		d->box[d->box_at] = (int16_t)x;
+ 		if (++d->box_at == d->box_len) {
+ 			d->box_at = 0;
+ 		}
