@@ -33,6 +33,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+      tag: ${{ steps.up.outputs.tag }}
+      short: ${{ steps.up.outputs.short }}
     steps:
       # before anything is downloaded: a release with the newest upstream commit means there is nothing to do
       - name: Check for a release
@@ -182,6 +186,16 @@ jobs:
           (cd ../dist && sha256sum rfoundry-* "rf-flex-cps-site-$tag.zip" "licenses-$tag.zip" > SHA256SUMS)
           ls -la ../dist
 
+      - name: Keep the site for the Windows setup
+        if: steps.check.outputs.skip == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: |
+            dist/rf-flex-cps-site-*.zip
+            licenses
+          retention-days: 1
+
       - name: Publish the release
         if: steps.check.outputs.skip == 'false'
         env:
@@ -214,4 +228,119 @@ jobs:
           if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
               --body "The build of RadioFoundry \`${{ steps.up.outputs.sha }}\` with the FLEX patches failed. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. The previous release stays the newest."
+          fi
+
+  # The Windows setup: the app with its own Python, the site of this release, the shortcuts and the WinUSB driver for
+  # the radio's update mode (libwdi's wdi-simple), in one RF-FLEX-CPS-Setup-<tag>.exe added to the release
+  windows-setup:
+    needs: build
+    if: needs.build.outputs.skip == 'false'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      LIBWDI_TAG: v1.5.1
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: Get RF-FLEX
+        uses: actions/checkout@v4
+
+      - name: Get the site
+        uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: setup-src
+
+      - name: Cache the driver installer
+        id: wdi-cache
+        uses: actions/cache@v4
+        with:
+          path: wdi
+          key: wdi-simple-${{ env.LIBWDI_TAG }}-x64
+
+      - name: Get libwdi and its WinUSB files
+        if: steps.wdi-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          git clone -q --depth 1 --branch %LIBWDI_TAG% https://github.com/pbatard/libwdi.git libwdi
+          cd libwdi
+          curl -sL https://go.microsoft.com/fwlink/p/?LinkID=253170 -o wdk-redist.msi
+          curl -sL https://github.com/mcuee/libusb-win32/releases/download/release_1.4.0.0/libusb-win32-bin-1.4.0.0.zip -o libusb0.zip
+          curl -sL https://github.com/mcuee/libusbk/releases/download/V3.1.0.0/libusbK-3.1.0.0-bin.7z -o libusbk.7z
+          msiexec /a wdk-redist.msi /qn TARGETDIR=%CD%\wdk
+          7z x -y libusb0.zip > nul
+          7z x -y libusbk.7z > nul
+          move libusb-win32* libusb0
+          move libusbK* libusbk
+
+      - name: Add MSBuild
+        if: steps.wdi-cache.outputs.cache-hit != 'true'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build the driver installer
+        if: steps.wdi-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        working-directory: libwdi
+        run: |
+          msbuild libwdi.sln /m /p:Configuration=Release,Platform=x64,BuildMacros="WDK_DIR=\"../wdk/Windows Kits/8.0\";LIBUSB0_DIR=\"../libusb0\";LIBUSBK_DIR=\"../libusbk/bin\""
+          mkdir ..\wdi
+          copy x64\Release\examples\wdi-simple.exe ..\wdi\
+          copy COPYING-LGPL ..\wdi\
+          copy COPYING ..\wdi\
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build the app
+        shell: pwsh
+        run: |
+          python -m pip install -q pyinstaller
+          pyinstaller --noconfirm --clean --onedir --noconsole --name "RF-FLEX CPS" --icon app/rf-flex.ico `
+            --distpath pyi-dist --workpath pyi-build app/rfflex_cps.py
+          New-Item -ItemType Directory -Force setup-src/app, setup-src/site, setup-src/driver | Out-Null
+          Copy-Item -Recurse "pyi-dist/RF-FLEX CPS/*" setup-src/app/
+          Copy-Item app/rf-flex.ico, app/README.md setup-src/app/
+          Move-Item setup-src/dist/rf-flex-cps-site-*.zip setup-src/site/
+          Copy-Item wdi/wdi-simple.exe setup-src/driver/
+          Copy-Item LICENSE setup-src/licenses/LICENSE-RF-FLEX
+          Copy-Item wdi/COPYING-LGPL setup-src/licenses/libwdi-LGPL-3.0.txt
+          $py = python -c "import sys; print(sys.base_prefix)"
+          Copy-Item "$py/LICENSE.txt" setup-src/licenses/Python-LICENSE.txt
+          @"
+          Parts of the Windows setup that are not RadioFoundry:
+
+          - Python $(python -c "import platform; print(platform.python_version())") (PSF License, Python-LICENSE.txt), packed with PyInstaller (GPL 2.0 with the bootloader exception).
+          - driver\wdi-simple.exe: libwdi $env:LIBWDI_TAG (LGPL 3.0, libwdi-LGPL-3.0.txt). Source: https://github.com/pbatard/libwdi/tree/$env:LIBWDI_TAG
+          - The WinUSB co-installer files in wdi-simple.exe: Microsoft Windows Driver Kit redistributable components.
+          "@ | Set-Content -Encoding utf8 setup-src/licenses/THIRD_PARTY-windows.txt
+          Get-ChildItem -Recurse setup-src -Depth 1 | Select-Object FullName
+
+      - name: Build the setup
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path app/rfflex_cps.py -Pattern '^VERSION = "(.*)"').Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$ver" "/DTag=$env:TAG" "/DSrc=$PWD\setup-src" app/windows/setup.iss
+          Get-ChildItem setup-src/out
+
+      - name: Add the setup to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exe="setup-src/out/RF-FLEX-CPS-Setup-$TAG.exe"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D sums
+          (cd setup-src/out && sha256sum "RF-FLEX-CPS-Setup-$TAG.exe") >> sums/SHA256SUMS
+          gh release upload "$TAG" "$exe" sums/SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
+
+      - name: Report a failure
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Windows setup failed: RadioFoundry ${{ needs.build.outputs.short }}"
+          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The Windows setup for $TAG failed. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. The release has the firmware and the site; it has no setup."
           fi
