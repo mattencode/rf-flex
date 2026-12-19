@@ -126,7 +126,9 @@ jobs:
         id: build
         working-directory: rf
         run: |
-          make -j"$(nproc)" BOARD="$BOARD"
+          # keep the link errors: the failure report says when the image no longer fits in the flash
+          set -o pipefail
+          make -j"$(nproc)" BOARD="$BOARD" 2>&1 | tee ../make.log
           cc=$(make -s BOARD="$BOARD" print-cc)
           size="${cc%gcc}size"
           "$size" -A "build/$BOARD/rfoundry_$BOARD.elf" > ../size.txt
@@ -145,6 +147,27 @@ jobs:
           print("flash=%.1f" % (100.0 * flash / flash_total))
           print("ram=%.1f" % (100.0 * ram / ram_total))
           EOF
+
+      # RF-FLEX uses almost all of the DM-1701's flash. Above the limit an issue tells it before a RadioFoundry change
+      # makes the image too large and the build stops
+      - name: Warn when the flash is nearly full
+        if: steps.check.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLASH: ${{ steps.build.outputs.flash }}
+          FLASH_WARN: "99.0"
+        run: |
+          if awk -v f="$FLASH" -v w="$FLASH_WARN" 'BEGIN { exit !(f > w) }'; then
+            echo "::warning::Flash ${FLASH} % (limit ${FLASH_WARN} %)"
+            title="Flash nearly full"
+            body="RadioFoundry \`${{ steps.up.outputs.short }}\` with the FLEX patches uses ${FLASH} % of the DM-1701's flash (limit ${FLASH_WARN} %). A small upstream change can make the image too large. Turn off a feature that is not used (boards/dm1701/config.mk) or make the FLEX code smaller."
+            num=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[0].number')
+            if [ -z "$num" ]; then
+              gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            else
+              gh issue comment "$num" -R "$GITHUB_REPOSITORY" --body "$body"
+            fi
+          fi
 
       - name: Package the release
         if: steps.check.outputs.skip == 'false'
@@ -225,9 +248,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           title="Build failed: RadioFoundry ${{ steps.up.outputs.short }}"
+          body="The build of RadioFoundry \`${{ steps.up.outputs.sha }}\` with the FLEX patches failed. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. The previous release stays the newest."
+          over=$(grep -o "region .FLASH. overflowed by [0-9]* bytes" make.log 2>/dev/null | head -1 || true)
+          if [ -n "$over" ]; then
+            title="Build failed, flash full: RadioFoundry ${{ steps.up.outputs.short }}"
+            body="$body
+
+          The image does not fit in the flash: $over. Turn off a feature that is not used (boards/dm1701/config.mk) or make the FLEX code smaller."
+          fi
           if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
-              --body "The build of RadioFoundry \`${{ steps.up.outputs.sha }}\` with the FLEX patches failed. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. The previous release stays the newest."
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"
           fi
 
   # The Windows setup: the app with its own Python, the site of this release, the shortcuts and the WinUSB driver for
@@ -349,3 +379,26 @@ jobs:
             gh issue create -R "$GITHUB_REPOSITORY" --title "$title" \
               --body "The Windows setup for $TAG failed. See ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. The release has the firmware and the site; it has no setup."
           fi
+
+  # Each release is about 17 MB. The app uses only the newest one; the newest KEEP releases stay, the older ones and
+  # their tags go. Runs only after a complete release (firmware and Windows setup).
+  prune:
+    needs: [build, windows-setup]
+    if: needs.build.outputs.skip == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      KEEP: 10
+    steps:
+      - name: Remove the old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName,publishedAt \
+            -q 'map(select(.tagName | startswith("rf-flex-"))) | sort_by(.publishedAt) | reverse | .['"$KEEP"':] | .[].tagName' \
+            > old.txt
+          while read -r tag; do
+            echo "Removing $tag"
+            gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag
+          done < old.txt
+          echo "$(wc -l < old.txt) old releases removed, the newest $KEEP stay."

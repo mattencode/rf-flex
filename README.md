@@ -21,7 +21,11 @@ Every day GitHub Actions checks RadioFoundry's `main`. When it has a new commit:
 3. The firmware for the DM-1701 is built.
 4. The firmware and the RF-FLEX CPS site come out as a release, with the RadioFoundry commit in the name.
 
+5. Only the newest 10 releases stay. The build removes the older ones and their tags.
+
 When a patch no longer applies, the build opens an issue. The previous release then stays the newest.
+When the firmware uses more than 99 % of the flash, the build opens an issue "Flash nearly full". When the firmware
+does not fit, the issue of the failed build says so.
 
 ## Install
 
